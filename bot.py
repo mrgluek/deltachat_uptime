@@ -85,7 +85,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.0.8"
+VERSION = "3.0.9"
 SYNC_MAX_BYTES = 64 * 1024
 # 200 metrics / 100 cross-checks, including JSON's twelve-byte astral Unicode escaping at field limits.
 PEER_MAX_BYTES = 8 * 1024 * 1024
@@ -5948,43 +5948,60 @@ CHECK_CONCURRENCY = 200
 
 # The 30 s audit makes Delta Chat RPC calls on worker threads, and deltachat2 waits for an answer
 # without a timeout. Bounded here so a core that stops answering cannot freeze the scheduler loop.
-AUDIT_TIMEOUT_SECONDS = float(os.environ.get("UPTIME_AUDIT_TIMEOUT_SECONDS", "120"))
+def audit_timeout_from_env():
+    """UPTIME_AUDIT_TIMEOUT_SECONDS: default 120; 0 means no deadline; a bad value falls back to 120."""
+    try:
+        value = float(os.environ.get("UPTIME_AUDIT_TIMEOUT_SECONDS", "120"))
+    except ValueError:
+        return 120.0
+    return value if value >= 0 else 120.0
+
+
+AUDIT_TIMEOUT_SECONDS = audit_timeout_from_env()
 AUDIT_BACKOFF_MAX_SECONDS = 600
 
 
 async def incident_audit_pass():
     await _check_report_notices()
-    await push_status_apps()
-    await realtime_status_tick()
+    # Database only: first, so a stuck RPC call below does not hold back incident open/close
     active_incidents = await run_db(database.get_all_active_incidents)
     for inc in active_incidents:
         asyncio.create_task(sync_chat_incident_state(inc["dc_chat_id"]))
+    await push_status_apps()
+    await realtime_status_tick()
 
 
 class _AuditRunner:
     """Runs the 30 s audit as its own task, at most one at a time, with a deadline.
 
     wait_for frees the loop, but the worker thread of a stuck RPC call stays blocked. So after a
-    timeout the next pass waits 60, 120, ... up to 600 s (resets after a pass that finishes): at
-    most one more stuck thread per back-off interval instead of one every 30 s."""
+    timeout the next pass waits 60, 120, ... up to 600 s (resets after a pass that finishes), so a
+    stuck call costs one worker of rpc_executor per back-off interval instead of one every 30 s.
+    Once all 10 workers are stuck only the pool queue grows (a few bytes per interval). A finished
+    pass beats the "audit" heartbeat; while passes keep timing out it ages and the watchdog ends
+    the process, with a stack dump that shows the call that hangs."""
 
     def __init__(self):
         self.task = None
         self.timeouts = 0
         self.skip_until = 0.0
+        self.started = 0.0
 
     def start(self):
         if self.task is not None and not self.task.done():
-            logger.warning("Audit pass skipped: the previous one is still running")
+            logger.warning("Audit pass skipped: the previous one is still running (%d s)",
+                           time.monotonic() - self.started)
             return
         if time.monotonic() < self.skip_until:
             return
+        self.started = time.monotonic()
         self.task = asyncio.create_task(self._run())
 
     async def _run(self):
         try:
-            await asyncio.wait_for(incident_audit_pass(), AUDIT_TIMEOUT_SECONDS)
+            await asyncio.wait_for(incident_audit_pass(), AUDIT_TIMEOUT_SECONDS or None)
             self.timeouts = 0
+            process_watchdog.beat("audit")
         except asyncio.TimeoutError:
             self.timeouts += 1
             wait = min(AUDIT_BACKOFF_MAX_SECONDS, 30 * 2 ** self.timeouts)
@@ -12101,10 +12118,29 @@ def ensure_configured_account(bot, args) -> None:
         bot.logger.error(f"Automatic account creation failed: {e}")
 
 
+def start_watchdog(bot, wd=None):
+    """Starts the watchdog with its three heartbeats. Called from on_init, so a core that already
+    hangs during startup (before on_start) is caught too; the limit then also covers a core
+    start (e.g. a database migration) that takes longer than UPTIME_WATCHDOG_SECONDS."""
+    wd = wd or process_watchdog
+    watchdog.register_usr1_dump()
+    if wd.stall_seconds <= 0:
+        return False
+    for name in ("scheduler", "audit", "rpc"):
+        wd.register(name)
+    threading.Thread(target=watchdog.rpc_probe_loop, args=(wd, bot.rpc.get_all_account_ids),
+                     name="uptime_rpc_probe", daemon=True).start()
+    wd.start()
+    return True
+
+
 @dc_cli.on_init
 def on_init(bot, args):
     setup_custom_command_parser(bot)
     bot.logger.info(f"Initializing Uptime Bot v{VERSION}...")
+    # First, before any core call of startup, so a core that hangs from the start is caught as well
+    if getattr(getattr(args, "cmd", None), "__name__", "") == "_serve_cmd":
+        start_watchdog(bot)
     ensure_configured_account(bot, args)
 
     global dc_bot_instance, dc_accid, _storage_config_dir
@@ -12163,9 +12199,6 @@ def on_init(bot, args):
     _refresh_peer_rt_channels()
     monitor_thread = threading.Thread(target=start_monitoring_thread, daemon=True)
     monitor_thread.start()
-    if process_watchdog.stall_seconds > 0:
-        process_watchdog.register("scheduler")
-        process_watchdog.start()
 
 @dc_cli.on_start
 def on_start(bot, _args):
@@ -12173,10 +12206,6 @@ def on_start(bot, _args):
     global dc_bot_instance, dc_accid
     dc_bot_instance = bot
     accounts = bot.rpc.get_all_account_ids()
-    if process_watchdog.stall_seconds > 0:
-        process_watchdog.register("rpc")
-        threading.Thread(target=watchdog.rpc_probe_loop, args=(process_watchdog, bot.rpc.get_all_account_ids),
-                         name="uptime_rpc_probe", daemon=True).start()
     if accounts:
         dc_accid = accounts[0]
         try:

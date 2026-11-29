@@ -27,6 +27,9 @@ services:
       - DISPLAY_NAME
       - STATUS_TEXT
       - AVATAR_PATH
+      # Watchdog (3.0.9): .env can change or disable them (UPTIME_WATCHDOG_SECONDS=0 turns it off)
+      - UPTIME_WATCHDOG_SECONDS=${UPTIME_WATCHDOG_SECONDS:-900}
+      - UPTIME_AUDIT_TIMEOUT_SECONDS=${UPTIME_AUDIT_TIMEOUT_SECONDS:-120}
     # CPU cap: 1 core by default, because Docker refuses a cap above the number of cores of the
     # host. On a host with 2 or more cores set UPTIME_CPUS=2 in .env (de2 runs with 2: at 1 core
     # the container was throttled about 23 periods a minute and votes timed out)

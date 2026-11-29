@@ -86,10 +86,6 @@ class Watchdog:
     def start(self):
         if self._thread is not None:
             return
-        try:
-            faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
-        except (AttributeError, ValueError, OSError, RuntimeError):
-            pass  # no SIGUSR1 here (Windows) or not the main thread
         self._thread = threading.Thread(target=self._run, name="uptime_watchdog", daemon=True)
         self._thread.start()
 
@@ -103,6 +99,14 @@ class Watchdog:
                     return
             except Exception:
                 logger.exception("Watchdog pass failed")
+
+
+def register_usr1_dump():
+    """`kill -USR1` dumps the stacks of all threads to stderr; also when the watchdog is off."""
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
+    except (AttributeError, ValueError, OSError, RuntimeError):
+        pass  # no SIGUSR1 here (Windows) or not the main thread
 
 
 def rpc_probe_loop(watchdog, probe, interval=60.0, name="rpc", stop=None):

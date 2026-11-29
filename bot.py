@@ -78,6 +78,7 @@ import blockcheck
 import dc_fingerprint
 import peer_rt
 import transports_view
+import watchdog
 from outbox import outbox as dc_outbox, PRIO_ALERT, PRIO_REPLY, PRIO_UPDATE, PRIO_PEER, PRIO_TELEMETRY
 from outbox import SKIP_SEND, record_sent_mail
 
@@ -322,6 +323,7 @@ async def run_rpc(func, *args, **kwargs):
     return await loop.run_in_executor(rpc_executor, func, *args)
 
 dc_cli = BotCli("uptimebot")
+process_watchdog = watchdog.Watchdog(watchdog.stall_seconds_from_env())
 bot_qr_cache = {}
 last_sync_times = {}
 
@@ -5968,6 +5970,7 @@ async def monitoring_scheduler_loop():
     async with aiohttp.ClientSession(connector=connector, headers={"User-Agent": USER_AGENT}) as shared_session:
         while True:
             until_telemetry = 5
+            process_watchdog.beat("scheduler")
             try:
                 # If host network outage was detected, verify connectivity before launching checks
                 if _host_outage_active:
@@ -12114,6 +12117,9 @@ def on_init(bot, args):
     _refresh_peer_rt_channels()
     monitor_thread = threading.Thread(target=start_monitoring_thread, daemon=True)
     monitor_thread.start()
+    if process_watchdog.stall_seconds > 0:
+        process_watchdog.register("scheduler")
+        process_watchdog.start()
 
 @dc_cli.on_start
 def on_start(bot, _args):
@@ -12121,6 +12127,10 @@ def on_start(bot, _args):
     global dc_bot_instance, dc_accid
     dc_bot_instance = bot
     accounts = bot.rpc.get_all_account_ids()
+    if process_watchdog.stall_seconds > 0:
+        process_watchdog.register("rpc")
+        threading.Thread(target=watchdog.rpc_probe_loop, args=(process_watchdog, bot.rpc.get_all_account_ids),
+                         name="uptime_rpc_probe", daemon=True).start()
     if accounts:
         dc_accid = accounts[0]
         try:

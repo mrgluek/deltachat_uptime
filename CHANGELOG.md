@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Watchdog (`watchdog.py`). On 2026-11-29 the bot on de2 hung for 10 hours after a hypervisor stall of the host (kernel soft lockup, about 01:46-01:52 UTC): the status page kept answering, but the scheduler loop (checks, summary, audits) and the Delta Chat event handling stopped, nothing was logged, and Docker did not restart a process that had not exited. The scheduler loop now beats a heartbeat on every pass and a small thread asks the Delta Chat core a cheap question (`get_all_account_ids`) once a minute; `deltachat2` waits for an answer without a timeout, so a stuck or dead core never answers. When a heartbeat is silent for `UPTIME_WATCHDOG_SECONDS` (default 900, `0` turns it off), the bot writes the stacks of all threads to the log and exits with code 70, and `restart: unless-stopped` starts it again. `docker kill -s USR1 <container>` dumps the stacks on demand. Cost: one RPC call per minute and one dictionary write per scheduler pass.
+
 ## [3.0.8] - 2026-11-27
 
 ### Security

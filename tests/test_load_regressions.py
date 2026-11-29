@@ -342,6 +342,54 @@ class DatabaseLoadTests(unittest.TestCase):
             await bot.monitoring_scheduler_loop()
         database.close_db()
 
+    def test_stuck_audit_rpc_does_not_stop_the_scheduler_loop(self):
+        """2026-11-29: a Delta Chat RPC call that never returns (deltachat2 has no timeout) inside the
+        30 s audit froze the whole scheduler loop. The audit now has a deadline and runs as its own task."""
+        import threading
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls, flushed = [], []
+
+        async def stuck_rpc():
+            calls.append(1)
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)  # a blocked worker thread
+
+        async def run():
+            sleep = asyncio.sleep
+            ticks = [NOW + 31 * i for i in range(1, 6)]  # every pass is an audit pass
+            self.clock.return_value = NOW
+
+            async def advance(_):
+                await sleep(0.02)
+                if not ticks:
+                    raise asyncio.CancelledError
+                self.clock.return_value = ticks.pop(0)
+
+            async def run_db(fn, *args):
+                if fn is database.flush_transport_stats:
+                    flushed.append(self.clock.return_value)
+                return fn(*args) if fn is not database.cleanup_old_records else {}
+
+            clock = Mock(time=self.clock, monotonic=lambda: self.clock.return_value - NOW)
+            with (patch.multiple(bot, time=clock, run_db=run_db, dc_bot_instance=None, _host_outage_active=False,
+                                 _scheduler_cache={"resources": [], "resources_ts": NOW, "probe_targets": [],
+                                                   "probe_targets_ts": NOW, "ttl": 10 ** 9},
+                                 _check_report_notices=AsyncMock(), push_status_apps=AsyncMock(),
+                                 realtime_status_tick=stuck_rpc, _broadcast_peer_updates=AsyncMock(),
+                                 audit_abandoned_chats=AsyncMock(), last_peer_telemetry_broadcast=NOW,
+                                 AUDIT_TIMEOUT_SECONDS=0.05),
+                  patch.object(asyncio, "sleep", advance), self.assertRaises(asyncio.CancelledError)):
+                try:
+                    await asyncio.wait_for(bot.monitoring_scheduler_loop(), 10)
+                finally:
+                    release.set()  # asyncio.run waits for the default executor's threads
+
+        asyncio.run(run())
+        database.close_db()
+        self.assertGreaterEqual(len(flushed), 4, "the loop must keep running after the audit RPC hangs")
+        # 5 audit passes, 155 s of clock: attempts at 31 s and 93 s (back-off 60 s, then 120 s), not 5
+        self.assertEqual(len(calls), 2, "after a timeout the next audits back off instead of piling up threads")
+
     def test_scheduler_skips_recent_cleanup_after_restart(self):
         runs = []
 

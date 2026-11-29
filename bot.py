@@ -5946,8 +5946,58 @@ async def _run_grid_checks(groups, ticks, semaphore, session):
 CHECK_CONCURRENCY = 200
 
 
+# The 30 s audit makes Delta Chat RPC calls on worker threads, and deltachat2 waits for an answer
+# without a timeout. Bounded here so a core that stops answering cannot freeze the scheduler loop.
+AUDIT_TIMEOUT_SECONDS = float(os.environ.get("UPTIME_AUDIT_TIMEOUT_SECONDS", "120"))
+AUDIT_BACKOFF_MAX_SECONDS = 600
+
+
+async def incident_audit_pass():
+    await _check_report_notices()
+    await push_status_apps()
+    await realtime_status_tick()
+    active_incidents = await run_db(database.get_all_active_incidents)
+    for inc in active_incidents:
+        asyncio.create_task(sync_chat_incident_state(inc["dc_chat_id"]))
+
+
+class _AuditRunner:
+    """Runs the 30 s audit as its own task, at most one at a time, with a deadline.
+
+    wait_for frees the loop, but the worker thread of a stuck RPC call stays blocked. So after a
+    timeout the next pass waits 60, 120, ... up to 600 s (resets after a pass that finishes): at
+    most one more stuck thread per back-off interval instead of one every 30 s."""
+
+    def __init__(self):
+        self.task = None
+        self.timeouts = 0
+        self.skip_until = 0.0
+
+    def start(self):
+        if self.task is not None and not self.task.done():
+            logger.warning("Audit pass skipped: the previous one is still running")
+            return
+        if time.monotonic() < self.skip_until:
+            return
+        self.task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        try:
+            await asyncio.wait_for(incident_audit_pass(), AUDIT_TIMEOUT_SECONDS)
+            self.timeouts = 0
+        except asyncio.TimeoutError:
+            self.timeouts += 1
+            wait = min(AUDIT_BACKOFF_MAX_SECONDS, 30 * 2 ** self.timeouts)
+            self.skip_until = time.monotonic() + wait
+            logger.error("Audit pass did not finish in %d s (a Delta Chat RPC call is probably stuck); "
+                         "abandoned, next attempt in %d s", AUDIT_TIMEOUT_SECONDS, wait)
+        except Exception:
+            logger.exception("Error in the audit pass")
+
+
 async def monitoring_scheduler_loop():
     import collections
+    audit_runner = _AuditRunner()
     semaphore = asyncio.Semaphore(CHECK_CONCURRENCY)
     _last_peer_audit = 0
     _last_incident_audit = 0
@@ -6101,12 +6151,8 @@ async def monitoring_scheduler_loop():
                 # Audit incidents and peer liveness every 30 seconds (not every 5s)
                 if now - _last_incident_audit >= 30:
                     _last_incident_audit = now
-                    await _check_report_notices()
-                    await push_status_apps()
-                    await realtime_status_tick()
-                    active_incidents = await run_db(database.get_all_active_incidents)
-                    for inc in active_incidents:
-                        asyncio.create_task(sync_chat_incident_state(inc["dc_chat_id"]))
+                    # Not awaited here: a stuck Delta Chat RPC call must not stop the checks
+                    audit_runner.start()
 
                 if now - _last_peer_audit >= 30:
                     _last_peer_audit = now

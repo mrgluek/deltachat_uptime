@@ -230,7 +230,7 @@ class StatusAppsAtScale(Base):
         first = self.rpc.get_basic_chat_info.call_count
         self.run_pass(NOW + 120)
         self.assertEqual(self.rpc.get_basic_chat_info.call_count, first)
-        self.run_pass(NOW + bot.STATUS_CHAT_INFO_TTL + 120)
+        self.run_pass(NOW + 2 * bot.STATUS_CHAT_INFO_TTL + 1)  # every chat's cache has expired by then
         self.assertEqual(self.rpc.get_basic_chat_info.call_count, 2 * first)
 
     def test_status_app_and_page_show_redacted_urls(self):
@@ -573,11 +573,11 @@ class MirroredTargets(Base):
         self.assertEqual(database.get_active_probe_targets()[0]["name"], "a2")
 
     def test_a_target_the_owner_stopped_sending_can_be_taken_over(self):
-        database.save_probe_targets_batch([self.target()], "a@example.org")
-        with database._writer_transaction() as conn:
-            conn.execute("UPDATE probe_targets SET last_seen = last_seen - 3 * 86400")
-        database.save_probe_targets_batch([self.target(name="b")], "b@example.org")
-        self.assertEqual(database.get_active_probe_targets()[0]["source_peer"], "b@example.org")
+        with patch.object(database.time, "time", return_value=1_800_000_000):
+            database.save_probe_targets_batch([self.target()], "a@example.org")
+        with patch.object(database.time, "time", return_value=1_800_000_000 + 2 * 86400):
+            database.save_probe_targets_batch([self.target(name="b")], "b@example.org")
+            self.assertEqual(database.get_active_probe_targets()[0]["source_peer"], "b@example.org")
 
     def test_total_cap_over_all_peers(self):
         with patch.object(database, "MAX_PROBE_TARGETS_TOTAL", 300):
@@ -622,18 +622,39 @@ class RequestersGetResults(Base):
         self.assertEqual(len(database.get_active_probe_targets()), 1)
 
     def test_second_peer_cannot_change_settings_or_squat_after_the_owner_stops(self):
-        database.save_probe_targets_batch([self.target(type="http", expected_keyword="ok")], "a@example.org")
-        database.save_probe_targets_batch([self.target(type="tcp", expected_keyword="evil")], "b@example.org")
-        row = database.get_active_probe_targets()[0]
-        self.assertEqual((row["source_peer"], row["type"], row["expected_keyword"]), ("a@example.org", "http", "ok"))
-        # b keeps the target alive for itself (last_seen moves) without changing it
-        with database._writer_transaction() as conn:
-            conn.execute("UPDATE probe_targets SET last_seen = last_seen - 3 * 86400")
-            conn.execute("UPDATE probe_target_requesters SET last_seen = last_seen - 3 * 86400 WHERE peer = 'a@example.org'")
-        database.save_probe_targets_batch([self.target(type="tcp", expected_keyword="b")], "b@example.org")
-        row = database.get_active_probe_targets()[0]
-        self.assertEqual((row["source_peer"], row["type"]), ("b@example.org", "tcp"))  # the stale owner is replaced
-        self.assertEqual(database.get_probe_requesters()[self.URL], ["b@example.org"])  # a stopped asking
+        """A sends once and stops; B keeps sending every 2 h. B's settings take over once A has been silent for
+        a day, not before and not never (B's sends keep the target alive but must not keep A's ownership alive)."""
+        t0 = 1_800_000_000
+        owner = []
+
+        def send(peer, at, keyword):
+            with patch.object(database.time, "time", return_value=at):
+                database.save_probe_targets_batch([self.target(expected_keyword=keyword)], peer)
+                row = database.get_active_probe_targets()[0]
+            return row["source_peer"], row["expected_keyword"]
+
+        self.assertEqual(send("a@example.org", t0, "evil"), ("a@example.org", "evil"))
+        for hours in range(2, 73, 2):  # B every 2 h for 3 days, A silent
+            owner.append((hours, send("b@example.org", t0 + hours * 3600, "ok")))
+        before = [o for h, o in owner if h <= 24]
+        after = [o for h, o in owner if h > 24]
+        self.assertTrue(all(o == ("a@example.org", "evil") for o in before), before)  # still A's settings within the day
+        self.assertEqual(after[0], ("b@example.org", "ok"))  # first B send after A was silent for more than a day
+        self.assertTrue(all(o == ("b@example.org", "ok") for o in after))
+        with patch.object(database.time, "time", return_value=t0 + 72 * 3600):
+            self.assertEqual(database.get_probe_requesters()[self.URL], ["b@example.org"])
+
+    def test_the_owner_keeps_its_settings_while_it_still_asks(self):
+        t0 = 1_800_000_000
+        with patch.object(database.time, "time", return_value=t0):
+            database.save_probe_targets_batch([self.target(expected_keyword="ok")], "a@example.org")
+        for hours in range(2, 73, 2):
+            for peer, keyword in (("a@example.org", "ok"), ("b@example.org", "evil")):
+                with patch.object(database.time, "time", return_value=t0 + hours * 3600):
+                    database.save_probe_targets_batch([self.target(expected_keyword=keyword)], peer)
+        with patch.object(database.time, "time", return_value=t0 + 72 * 3600):
+            row = database.get_active_probe_targets()[0]
+        self.assertEqual((row["source_peer"], row["expected_keyword"]), ("a@example.org", "ok"))
 
     def test_cap_counts_per_requester_and_shared_urls_cost_no_total_slot(self):
         urls = [f"https://u{i}.example.org/" for i in range(200)]
@@ -698,6 +719,50 @@ class RequestersGetResults(Base):
             self.assertEqual(got, want)
 
 
+class StatusAppsOverSeveralCacheLifetimes(StatusAppsAtScale):
+    """200 unchanged chats over 25 minutes of 30 s passes (more than the longest name cache life of 20 min): the
+    expiries of the name and member caches must not make an expensive pass (3.1.0 as first pushed built a full
+    state for every expired chat, in clusters: peaks of about 450 connections and 210 RPC calls)."""
+
+    def build(self):
+        super().build()
+        # Real chats were last sent at different times; their full-state refreshes (30 min after the send) spread too
+        with database._writer_transaction() as conn:
+            for chat in range(1000, 1000 + self.CHATS):
+                conn.execute("UPDATE chats SET webxdc_last_sent_at = ? WHERE dc_chat_id = ?",
+                             (NOW - 60 - (chat * 7) % 1200, chat))
+
+    def test_connections_and_rpc_calls_per_pass_stay_flat(self):
+        self.build()
+        connections = self.count_connections()
+        self.run_pass()
+        peak_connections = peak_rpc = total_connections = passes = 0
+        for step in range(1, 51):
+            self.rpc.reset_mock()
+            connections.reset_mock()
+            queue = self.run_pass(NOW + 30 * step)
+            queue.assert_not_called()
+            rpc = sum(len(c.call_args_list) for c in (self.rpc.get_existing_msg_ids, self.rpc.get_basic_chat_info,
+                                                      self.rpc.get_chat_contacts))
+            peak_connections = max(peak_connections, connections.call_count)
+            peak_rpc = max(peak_rpc, rpc)
+            total_connections += connections.call_count
+            passes += 1
+        # Each chat is evaluated in full once per 30 min (about 4 connections), at its own time: 200 chats
+        # give about 13 connections per pass on average; the old name cache clustered 450 into one pass
+        self.assertLessEqual(peak_connections, 60, "peak database connections in one pass")
+        self.assertLessEqual(peak_rpc, 61, "peak RPC calls in one pass")
+        self.assertLessEqual(total_connections / passes, 20, "average connections per pass")
+
+    def test_a_rename_found_by_the_cache_refresh_still_builds_the_state(self):
+        self.build()
+        self.run_pass()
+        self.rpc.get_basic_chat_info.side_effect = lambda acc, chat: {"name": f"Renamed {chat}"}
+        queue = self.run_pass(NOW + 2 * bot.STATUS_CHAT_INFO_TTL + 60)  # every cache has expired
+        self.assertEqual(database.get_config("webxdc_chat_name:1005"), "Renamed 1005")
+        self.assertEqual(len(queue.call_args_list), self.CHATS)  # the new name changes the state of every chat
+
+
 class StatusAppsOldLastSend(StatusAppsAtScale):
     """The chat was last sent long ago and nothing changed: a full state is built once per refresh period,
     not on every 30 s pass (3.1.0 as first released did it every pass)."""
@@ -720,7 +785,7 @@ class StatusAppsOldLastSend(StatusAppsAtScale):
             self.assertLessEqual(connections.call_count, 6, f"pass {step}")
             self.assertEqual(self.rpc.get_basic_chat_info.call_count, 0)
         connections.reset_mock()
-        self.run_pass(NOW + bot.STATUS_REFRESH_SECONDS + 60)  # once per refresh period it is evaluated again
+        self.run_pass(NOW + bot.STATUS_REFRESH_SECONDS + bot.STATUS_CHAT_INFO_TTL + 60)  # evaluated again by then
         self.assertGreater(connections.call_count, 6)
 
 

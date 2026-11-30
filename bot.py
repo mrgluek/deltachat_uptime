@@ -8226,21 +8226,27 @@ def queue_status_app(chat_id, bot, accid, known_msg_id=None):
                             key=("status-app", chat_id), label="status app", kind=None)
 
 
-STATUS_CHAT_INFO_TTL = 600  # name and member count of a status chat change rarely: asked of the core every 10 min
+STATUS_CHAT_INFO_TTL = 600  # name and member count of a status chat change rarely: asked of the core every 10-20 min
 _status_chat_info = {}      # chat id -> (bot, fetched at, name, member count)
 _status_push_sig = {}       # chat id -> inputs of the last audit that found nothing to send
 _STATUS_PUSH_KEYS = ("app_version", "posted_at", "reposted_at", "update_count", "pin_pending", "chat_name",
                      "dirty", "clean", "attempt_revision", "full_state_hash", "updates")
 
 
+def _status_info_offset(chat_id) -> int:
+    """Extra seconds a chat's name cache lives: scattered over the TTL (chat ids are consecutive, so the
+    id is hashed first), so the refreshes of 200 chats spread over 10 minutes instead of one pass."""
+    return (chat_id * 2654435761 % 2 ** 32) % STATUS_CHAT_INFO_TTL
+
+
 def _status_chat_info_fresh(bot, chat_id, now) -> bool:
     cached = _status_chat_info.get(chat_id)
-    return bool(cached and cached[0] is bot and now - cached[1] < STATUS_CHAT_INFO_TTL + chat_id % 60)
+    return bool(cached and cached[0] is bot and now - cached[1] < STATUS_CHAT_INFO_TTL + _status_info_offset(chat_id))
 
 
 def _status_chat_name_and_members(bot, accid, chat_id, now):
-    """(name, member count) from the core, cached for STATUS_CHAT_INFO_TTL (plus up to a minute per chat,
-    so 200 chats do not all expire in the same pass). Blocking: call through run_rpc."""
+    """(name, member count) from the core, cached for STATUS_CHAT_INFO_TTL plus up to the same
+    again per chat (chat id modulo the TTL), so 200 chats do not all expire in the same pass. Blocking: call through run_rpc."""
     if _status_chat_info_fresh(bot, chat_id, now):
         return _status_chat_info[chat_id][2:4]
     chat = bot.rpc.get_basic_chat_info(accid, chat_id)
@@ -8313,16 +8319,20 @@ async def push_status_apps():
                              settings.get(f"webxdc_update_count:{chat_id}"), settings.get(f"webxdc_full_state_hash:{chat_id}"),
                              _status_rows_signature(all_rows[chat_id], now))
                 known = _status_push_sig.get(chat_id)
-                # Unchanged inputs are re-evaluated once per STATUS_REFRESH_SECONDS (time-driven changes such as the
-                # 30-day window and the full-state refresh), whenever the app was last sent
+                # Unchanged inputs are re-evaluated every 30-40 min (STATUS_REFRESH_SECONDS plus a per-chat offset, so chats evaluated
+                # in the same pass do not all come due in the same pass again), whenever the app was last sent
                 refresh_at = (saved["webxdc_last_sent_at"] or 0) + STATUS_REFRESH_SECONDS
-                if (known and known[0] == signature and now - known[1] < STATUS_REFRESH_SECONDS
-                        and not known[1] < refresh_at <= now  # the full-state refresh became due after that evaluation
-                        and _status_chat_info_fresh(dc_bot_instance, chat_id, now)):
-                    continue  # nothing changed since the audit that found nothing to send; the name is re-read every 10 min
+                unchanged = (known and known[0] == signature
+                             and now - known[1] < STATUS_REFRESH_SECONDS + _status_info_offset(chat_id)  # 30-40 min, scattered
+                             and not known[1] < refresh_at <= now)  # the full-state refresh became due after that evaluation
+                if unchanged and _status_chat_info_fresh(dc_bot_instance, chat_id, now):
+                    continue  # nothing changed since the evaluation that found nothing to send
+                stored_name = settings.get(f"webxdc_chat_name:{chat_id}")
                 name, members = await run_rpc(_status_chat_name_and_members, dc_bot_instance, dc_accid, chat_id, now)
-                if name != settings.get(f"webxdc_chat_name:{chat_id}"):
+                if name != stored_name:
                     await run_db(database.set_config, f"webxdc_chat_name:{chat_id}", name)
+                elif unchanged:
+                    continue  # only the name cache had expired: same name, same inputs, no state to build
                 urgent = dirty != clean and dirty != attempted
                 realtime = (chat_id in STATUS_REALTIME_CHATS or settings.get(f"report_live:{chat_id}") == "on") and \
                     _status_realtime_msg_active(msg_id)

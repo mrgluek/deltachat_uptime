@@ -2913,10 +2913,13 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
             rows.append((url, name, chk_type, kw, method, source_peer, now))
 
         if rows:
-            # The check settings stay with the peer that owns the target while it still sends it (seen in
-            # the last day); another requester only refreshes last_seen. A stale owner can be replaced.
+            # The check settings stay with the peer that owns the target while it still asks for it (its own
+            # requester row seen in the last day); another requester only keeps the target alive (last_seen).
+            # Staleness is read from the owner's requester row, which this send has not touched yet (the
+            # requester rows are written after this statement), in the one batched statement.
             owns = ("(probe_targets.source_peer IS excluded.source_peer OR probe_targets.source_peer IS NULL "
-                    "OR probe_targets.last_seen < excluded.last_seen - 86400)")
+                    "OR NOT EXISTS (SELECT 1 FROM probe_target_requesters r WHERE r.url = probe_targets.url "
+                    "AND r.peer = probe_targets.source_peer AND r.last_seen >= excluded.last_seen - 86400))")
             cursor.executemany(f'''
                 INSERT INTO probe_targets (url, name, type, expected_keyword, http_method, source_peer, last_seen)
                 VALUES (?, ?, ?, ?, ?, ?, ?)

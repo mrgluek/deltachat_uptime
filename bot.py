@@ -87,6 +87,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger("uptime_bot")
 VERSION = "3.1.0"
 SYNC_MAX_BYTES = 64 * 1024
+PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
 # 200 metrics / 100 cross-checks, including JSON's twelve-byte astral Unicode escaping at field limits.
 PEER_MAX_BYTES = 8 * 1024 * 1024
@@ -2558,6 +2559,7 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
     resources = await asyncio.to_thread(database.get_all_resources)
     resources = await asyncio.to_thread(_filter_peer_shareable_resources, dc_bot_instance, dc_accid, resources or [])
     probe_targets = await asyncio.to_thread(database.get_active_probe_targets)
+    requesters = await asyncio.to_thread(database.get_probe_requesters) if probe_targets else {}  # one query for all
     has_carrier = any(peer.get("rt_msg_id") for peer in peers)
     if not resources and not probe_targets and not (has_carrier or _peer_rt_links or _telemetry_rt_peers):
         return
@@ -2583,21 +2585,24 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
             "last_checked": r.get("last_checked") or now
         })
 
-    # 2. Results for probe targets, grouped by the peer that requested them
+    # 2. Results for probe targets, for every peer that asked for them (not only the one that owns the settings)
     probe_by_source = {}
     for pt in probe_targets or []:
         url = pt.get("url")
-        source = (pt.get("source_peer") or "").lower()
-        if not url or not source or url in shared_urls:
+        if not url or url in shared_urls:
             continue
-        probe_by_source.setdefault(source, []).append({
+        asked = requesters.get(url) or [pt.get("source_peer")]
+        item = {
             "url": url,
             "type": pt.get("type") or "http",
             "expected_keyword": pt.get("expected_keyword"),
             "status": pt.get("last_status") or "unknown",
             "latency_ms": pt.get("last_latency_ms"),
             "last_checked": pt.get("last_checked") or now
-        })
+        }
+        for source in {(a or "").lower() for a in asked}:
+            if source:
+                probe_by_source.setdefault(source, []).append(item)
 
     self_addr = _get_self_addr(dc_bot_instance, dc_accid)
     node_name = database.get_local_node_name()
@@ -3339,8 +3344,10 @@ def get_ping_baseline(ip: str) -> float | None:
 
 
 def note_ping_sample(ip: str, sample_ms: int, degraded: bool) -> None:
-    """Updates the usual round trip of ip in memory; the database write is batched (flush_ping_baselines)."""
-    usual = get_ping_baseline(ip)
+    """Updates the usual round trip of ip in memory; the database write is batched (flush_ping_baselines).
+    Runs on the event loop, which is the only writer of the ping dictionaries; the baseline is loaded
+    before (see `_load_ping_baseline`), so no database read happens here."""
+    usual = _ping_baseline_cache[ip] if ip in _ping_baseline_cache else get_ping_baseline(ip)
     new = next_ping_baseline(usual, sample_ms, degraded)
     if new is None:
         return
@@ -3353,18 +3360,40 @@ def note_ping_sample(ip: str, sample_ms: int, degraded: bool) -> None:
         _bounded_put(_ping_baseline_stored_at, ip, now)
 
 
-def flush_ping_baselines() -> int:
-    """Writes the changed baselines in one transaction. Runs from the scheduler every few seconds."""
-    if not _ping_baseline_dirty:
-        return 0
-    batch = dict(_ping_baseline_dirty)
-    for ip in batch:
-        _ping_baseline_dirty.pop(ip, None)
+async def _load_ping_baseline(ip: str) -> bool:
+    """Makes sure the baseline of ip is in the cache: the read runs on a thread, the cache is written here
+    on the loop. False when the read failed (the sample is then not used to teach the baseline)."""
+    if ip in _ping_baseline_cache:
+        return True
     try:
-        database.set_ping_baselines(batch)
+        value = await asyncio.to_thread(database.get_ping_baseline, ip)
     except Exception as e:
-        logger.debug(f"Could not store {len(batch)} ping baselines: {e}")
+        logger.debug(f"Could not read the ping baseline of {ip}: {e}")
+        return False
+    _bounded_put(_ping_baseline_cache, ip, value)
+    return True
+
+
+def take_dirty_ping_baselines() -> dict:
+    """The baselines waiting to be written, removed from the queue in one step (call on the loop)."""
+    batch = dict(_ping_baseline_dirty)
+    _ping_baseline_dirty.clear()
+    return batch
+
+
+def store_ping_baselines(batch: dict) -> int:
+    if batch:
+        try:
+            database.set_ping_baselines(batch)
+        except Exception as e:
+            logger.debug(f"Could not store {len(batch)} ping baselines: {e}")
     return len(batch)
+
+
+def flush_ping_baselines() -> int:
+    """Takes and writes the changed baselines in one transaction (the scheduler splits it: take on the
+    loop, write on the database pool)."""
+    return store_ping_baselines(take_dirty_ping_baselines())
 
 
 _TRACE_HOP_RE = re.compile(r"^\s*(\d+)\s+(.*)$")
@@ -3851,12 +3880,18 @@ def _is_dc_admin(bot, accid, contact_id, chat_id: int = None, *, msg=None):
             if not c_fp:
                 _log_missing_admin_fingerprint(accid, contact_id)
                 return False
+            stored_chat = database.get_config("admin_chat_id")
             if database.bind_admin_fingerprint(admin_email, c_fp):
-                logger.warning("Admin key bound to %s on its first encrypted message", c_fp[-8:])
-                _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
-                    text=f"🔐 Admin key bound: `{c_fp[-8:]}`. From now on admin commands need this key "
-                         "and an encrypted message. If this was not you, run `set_admin.py --reset` on the server."),
-                    priority=PRIO_REPLY, label="admin key bound")
+                logger.error("Admin key %s bound to %s on its first encrypted message (chat %s)",
+                             c_fp[-8:], admin_email, msg.chat_id)
+                notice = (f"🔐 Admin key bound: `{c_fp[-8:]}`. From now on admin commands need this key "
+                          "and an encrypted message. If this was not you, run `set_admin.py --reset` on the server.")
+                targets = [msg.chat_id]
+                if stored_chat and stored_chat.isdigit() and int(stored_chat) != msg.chat_id:
+                    targets.append(int(stored_chat))  # the admin's known chat, in case the binder is not the admin
+                for target in targets:
+                    _dc_send_msg_with_stats(bot, accid, target, MsgData(text=notice),
+                                            priority=PRIO_REPLY, label="admin key bound")
             if chat_id:
                 database.set_config("admin_chat_id", str(chat_id))
             return True
@@ -4492,11 +4527,13 @@ async def _run_single_check(resource, session, keyword_error_limit):
                 return False, f"Ping failed: {ping_error}" if ping_error else "Timeout", elapsed_ms
             rtts_ms = [max(1, int(r * 1000)) for r in rtts]
             # Memory only once the baseline is cached; the database is read on the first sample of an address
-            usual = _ping_baseline_cache[host] if host in _ping_baseline_cache else await asyncio.to_thread(get_ping_baseline, host)
+            baseline_known = await _load_ping_baseline(host)
+            usual = _ping_baseline_cache.get(host)
             state, details = assess_ping(rtts_ms, PING_COUNT, usual)
             latency_ms = int(statistics.median(rtts_ms))
             bad = state == CHECK_DEGRADED
-            note_ping_sample(host, latency_ms, bad)  # a bad series never teaches the baseline; the write is batched
+            if baseline_known:
+                note_ping_sample(host, latency_ms, bad)  # a bad series never teaches the baseline; the write is batched
             if bad and not confirm_degraded(host, True):
                 state = True  # not yet: reachable, the details still say how slow
             elif not bad:
@@ -6388,7 +6425,9 @@ async def monitoring_scheduler_loop():
                 if now - _last_transport_flush >= 10:
                     _last_transport_flush = now
                     await run_db(database.flush_transport_stats)
-                    await run_db(flush_ping_baselines)
+                    batch = take_dirty_ping_baselines()  # on the loop, the only writer of the dictionaries
+                    if batch:
+                        await run_db(store_ping_baselines, batch)
 
             except Exception as e:
                 logger.error(f"Error in monitoring scheduler loop: {e}")
@@ -8273,8 +8312,12 @@ async def push_status_apps():
                              saved["status_line_hash"], saved["status_line_msg_id"], dirty, clean, attempted,
                              settings.get(f"webxdc_update_count:{chat_id}"), settings.get(f"webxdc_full_state_hash:{chat_id}"),
                              _status_rows_signature(all_rows[chat_id], now))
-                if (_status_push_sig.get(chat_id) == signature and saved["webxdc_last_sent_at"] is not None
-                        and now - saved["webxdc_last_sent_at"] < STATUS_REFRESH_SECONDS
+                known = _status_push_sig.get(chat_id)
+                # Unchanged inputs are re-evaluated once per STATUS_REFRESH_SECONDS (time-driven changes such as the
+                # 30-day window and the full-state refresh), whenever the app was last sent
+                refresh_at = (saved["webxdc_last_sent_at"] or 0) + STATUS_REFRESH_SECONDS
+                if (known and known[0] == signature and now - known[1] < STATUS_REFRESH_SECONDS
+                        and not known[1] < refresh_at <= now  # the full-state refresh became due after that evaluation
                         and _status_chat_info_fresh(dc_bot_instance, chat_id, now)):
                     continue  # nothing changed since the audit that found nothing to send; the name is re-read every 10 min
                 name, members = await run_rpc(_status_chat_name_and_members, dc_bot_instance, dc_accid, chat_id, now)
@@ -8293,7 +8336,7 @@ async def push_status_apps():
                         and not first_state
                         and not status_app_refresh_due(chat_id, saved, state, now, settings=settings)
                         and saved["status_line_msg_id"] and saved["status_line_hash"] == _status_line_hash(status_line_text(state))):
-                    _status_push_sig[chat_id] = signature
+                    _status_push_sig[chat_id] = (signature, now)
                     continue
                 updates = json.loads(settings.get(f"webxdc_updates:{chat_id}") or "[]")
                 attempts = sum(now - ts < 3600 for ts in updates)
@@ -12998,7 +13041,9 @@ def on_new_message(bot, accid, event):
             if not peer or not is_private_chat:
                 logger.warning(f"Ignoring peer HELLO_ACK from unknown sender {sender_addr or msg.from_id}")
                 return
-            database.add_or_update_peer(peer["email"], chat_id=msg.chat_id, last_seen=int(time.time()))
+            # An unencrypted ACK matched by address alone must not move the peer's chat (as for HELLO)
+            moved = {"chat_id": msg.chat_id} if getattr(msg, "show_padlock", False) else {}
+            database.add_or_update_peer(peer["email"], last_seen=int(time.time()), **moved)
             _record_peer_activity(peer["email"])
             _note_peer_announcement(peer, ack_data,
                                     allow_caps=_is_trusted_peer_msg(msg, peer, is_private_chat), stamp=stamp)
@@ -13032,11 +13077,14 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_CHECK_BATCH_REQ]") + len("[UPTIME_PEER_CHECK_BATCH_REQ]")
             end_idx = text.find("[/UPTIME_PEER_CHECK_BATCH_REQ]")
-            req_data = json.loads(text[start_idx:end_idx].strip())
+            if end_idx - start_idx > PEER_BATCH_MAX_BYTES:
+                logger.warning("Peer CHECK_BATCH_REQ payload exceeds %d bytes; ignoring", PEER_BATCH_MAX_BYTES)
+                return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping batch check request from untrusted sender {sender_addr or msg.from_id} in chat {msg.chat_id}")
                 return
+            req_data = json.loads(text[start_idx:end_idx].strip())  # only after the sender is verified
             handle_peer_check_batch_req(bot, accid, peer, msg.chat_id, req_data, stamp=stamp)
         except Exception as e:
             logger.error(f"Error processing peer batch check request: {e}")
@@ -13047,11 +13095,14 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_CHECK_BATCH_RESP]") + len("[UPTIME_PEER_CHECK_BATCH_RESP]")
             end_idx = text.find("[/UPTIME_PEER_CHECK_BATCH_RESP]")
-            resp_data = json.loads(text[start_idx:end_idx].strip())
+            if end_idx - start_idx > PEER_BATCH_MAX_BYTES:
+                logger.warning("Peer CHECK_BATCH_RESP payload exceeds %d bytes; ignoring", PEER_BATCH_MAX_BYTES)
+                return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping batch check response from untrusted sender {sender_addr or msg.from_id}")
                 return
+            resp_data = json.loads(text[start_idx:end_idx].strip())  # only after the sender is verified
             handle_peer_check_batch_resp(bot, accid, peer, msg.chat_id, resp_data, sender_addr=sender_addr,
                                          arrived_at=arrived_at, stamp=stamp)
         except Exception as e:

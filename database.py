@@ -815,6 +815,19 @@ def init_db():
         if "down_since" not in pt_columns:
             # Start of the current local outage of a peer's target: drives the check slowdown
             cursor.execute("ALTER TABLE probe_targets ADD COLUMN down_since INTEGER")
+        # Every peer that asked this node to probe a URL (probe_targets keeps the settings of the first one)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS probe_target_requesters (
+                url TEXT NOT NULL,
+                peer TEXT NOT NULL,
+                last_seen INTEGER,
+                PRIMARY KEY (url, peer)
+            ) WITHOUT ROWID
+        ''')
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_probe_requesters_peer ON probe_target_requesters(peer, last_seen)")
+        # A 3.0.9 database has only the owner of each target: it becomes the first requester
+        cursor.execute("""INSERT OR IGNORE INTO probe_target_requesters (url, peer, last_seen)
+                          SELECT url, source_peer, last_seen FROM probe_targets WHERE source_peer IS NOT NULL""")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_probe_targets_source_seen ON probe_targets(source_peer, last_seen)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_probe_targets_seen ON probe_targets(last_seen)")
         # Before 2.25.2 a peer's smtp:// target was stored as "http" and checked as a web page, so
@@ -2119,6 +2132,7 @@ def cleanup_old_records(retention_days: int = 90) -> dict[str, int]:
         "chat_events": _delete_old_rows("chat_events", "ts < ?", (journal_cutoff,)),
         "ping_baselines": _delete_old_rows("ping_baselines", "updated_at < ?", (now - 30 * 86400,)),
     }
+    _delete_old_rows("probe_target_requesters", "last_seen < ?", (meas_cutoff,), key="url, peer")  # with their targets
     _cleanup_journal_keys(journal_cutoff)
     with _writer_transaction() as conn:
         _clear_disabled_peer_rt(conn)
@@ -2218,6 +2232,14 @@ def find_peer(identifier: str) -> dict | None:
     finally:
         conn.close()
 
+def _drop_peer_probe_targets(cursor, email):
+    """Stop scanning what only this peer asked for; targets another peer also asked for stay, owned by it."""
+    cursor.execute("DELETE FROM probe_target_requesters WHERE peer = ?", (email,))
+    cursor.execute("""UPDATE probe_targets SET source_peer = (SELECT MIN(peer) FROM probe_target_requesters r WHERE r.url = probe_targets.url)
+                      WHERE source_peer = ? AND EXISTS (SELECT 1 FROM probe_target_requesters r WHERE r.url = probe_targets.url)""", (email,))
+    cursor.execute("DELETE FROM probe_targets WHERE source_peer = ?", (email,))
+
+
 def remove_peer(identifier: str) -> bool:
     global quorum_generation
     quorum_generation += 1
@@ -2230,7 +2252,7 @@ def remove_peer(identifier: str) -> bool:
         cursor.execute("DELETE FROM peers WHERE email = ?", (email,))
         removed = cursor.rowcount > 0
         # Stop scanning targets that were mirrored from this peer
-        cursor.execute("DELETE FROM probe_targets WHERE source_peer = ?", (email,))
+        _drop_peer_probe_targets(cursor, email)
         _peer_last_seen_updates.pop((DB_PATH, peer["fingerprint"]), None)
         return removed
 
@@ -2291,9 +2313,10 @@ def bind_peer_identity(email: str, fingerprint: str = None, new_email: str = Non
             else:
                 if other:
                     cursor.execute("DELETE FROM peers WHERE email = ?", (new_email,))
-                    cursor.execute("DELETE FROM probe_targets WHERE source_peer = ?", (new_email,))
+                    _drop_peer_probe_targets(cursor, new_email)
                 cursor.execute("UPDATE peers SET email = ? WHERE email = ?", (new_email, email))
                 cursor.execute("UPDATE probe_targets SET source_peer = ? WHERE source_peer = ?", (new_email, email))
+                cursor.execute("UPDATE OR REPLACE probe_target_requesters SET peer = ? WHERE peer = ?", (new_email, email))
                 if not own_fp:
                     cursor.execute("UPDATE peer_measurements SET source_peer = ? WHERE source_peer = ?", (new_email, email))
                     _prune_peer_measurements(cursor, new_email)
@@ -2845,18 +2868,19 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
         ignore_patterns = [row[0] for row in cursor.fetchall()]
 
         now = int(time.time())
-        # Cap how many active probe targets a single peer can make this node scan
+        # Cap how many active probe targets a single requester can make this node scan
         known_urls = set()
         if source_peer and max_per_source:
             cursor.execute(
-                "SELECT url FROM probe_targets WHERE source_peer = ? AND last_seen >= ?",
+                "SELECT url FROM probe_target_requesters WHERE peer = ? AND last_seen >= ?",
                 (source_peer, now - 86400)
             )
             known_urls = set(row[0] for row in cursor.fetchall())
         new_slots = max(0, max_per_source - len(known_urls)) if (source_peer and max_per_source) else None
-        # Whatever the sources, the active mirrored targets stay bounded in total
-        active_total = cursor.execute("SELECT COUNT(*) FROM probe_targets WHERE last_seen >= ?", (now - 86400,)).fetchone()[0]
-        total_slots = max(0, MAX_PROBE_TARGETS_TOTAL - active_total)
+        # Whatever the sources, the active mirrored targets stay bounded in total; a URL some peer already
+        # asked for costs no slot
+        active_urls = {row[0] for row in cursor.execute("SELECT url FROM probe_targets WHERE last_seen >= ?", (now - 86400,))}
+        total_slots = max(0, MAX_PROBE_TARGETS_TOTAL - len(active_urls))
 
         rows = []
         for item in targets[:200]:
@@ -2870,9 +2894,11 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
             if not url or target_matches_ignore(url, ignore_patterns):
                 continue
             if url not in known_urls:
-                if total_slots <= 0 or (new_slots is not None and new_slots <= 0):
+                if (url not in active_urls and total_slots <= 0) or (new_slots is not None and new_slots <= 0):
                     continue
-                total_slots -= 1
+                if url not in active_urls:
+                    total_slots -= 1
+                    active_urls.add(url)
                 if new_slots is not None:
                     new_slots -= 1
                 known_urls.add(url)
@@ -2887,22 +2913,42 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
             rows.append((url, name, chk_type, kw, method, source_peer, now))
 
         if rows:
-            cursor.executemany('''
+            # The check settings stay with the peer that owns the target while it still sends it (seen in
+            # the last day); another requester only refreshes last_seen. A stale owner can be replaced.
+            owns = ("(probe_targets.source_peer IS excluded.source_peer OR probe_targets.source_peer IS NULL "
+                    "OR probe_targets.last_seen < excluded.last_seen - 86400)")
+            cursor.executemany(f'''
                 INSERT INTO probe_targets (url, name, type, expected_keyword, http_method, source_peer, last_seen)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(url) DO UPDATE SET
-                    name = excluded.name,
-                    type = excluded.type,
-                    expected_keyword = excluded.expected_keyword,
-                    http_method = COALESCE(excluded.http_method, probe_targets.http_method),
-                    source_peer = COALESCE(excluded.source_peer, probe_targets.source_peer),
+                    name = CASE WHEN {owns} THEN excluded.name ELSE probe_targets.name END,
+                    type = CASE WHEN {owns} THEN excluded.type ELSE probe_targets.type END,
+                    expected_keyword = CASE WHEN {owns} THEN excluded.expected_keyword ELSE probe_targets.expected_keyword END,
+                    http_method = CASE WHEN {owns} THEN COALESCE(excluded.http_method, probe_targets.http_method)
+                                       ELSE probe_targets.http_method END,
+                    source_peer = CASE WHEN {owns} THEN COALESCE(excluded.source_peer, probe_targets.source_peer)
+                                       ELSE probe_targets.source_peer END,
                     last_seen = excluded.last_seen
-                -- Another peer cannot change how a target is checked or redirect its results while
-                -- the peer that owns it still sends it (seen in the last day)
-                WHERE probe_targets.source_peer IS excluded.source_peer
-                   OR probe_targets.source_peer IS NULL
-                   OR probe_targets.last_seen < excluded.last_seen - 86400
             ''', rows)
+            if source_peer:
+                cursor.executemany(
+                    "INSERT INTO probe_target_requesters (url, peer, last_seen) VALUES (?, ?, ?) "
+                    "ON CONFLICT(url, peer) DO UPDATE SET last_seen = excluded.last_seen",
+                    [(r[0], source_peer, now) for r in rows])
+
+
+def get_probe_requesters(max_age_seconds: int = 86400) -> dict:
+    """{url: [peers that asked for it in the last day]} from one query, for the telemetry pass."""
+    conn = _connect()
+    try:
+        out = {}
+        for url, peer in conn.execute("SELECT url, peer FROM probe_target_requesters WHERE last_seen >= ?",
+                                      (int(time.time()) - max_age_seconds,)):
+            out.setdefault(url, []).append(peer)
+        return out
+    finally:
+        conn.close()
+
 
 def get_active_probe_targets(max_age_seconds: int = 86400) -> list[dict]:
     conn = _connect()
@@ -2988,6 +3034,7 @@ def add_ignored_probe_target(url: str, reason: str = "") -> int:
         measured = [row[0] for row in cursor.fetchall() if target_matches_ignore(row[0], [url])]
         for target in matched:
             cursor.execute("DELETE FROM probe_targets WHERE url = ?", (target,))
+            cursor.execute("DELETE FROM probe_target_requesters WHERE url = ?", (target,))
         for target in measured:
             cursor.execute("DELETE FROM peer_measurements WHERE url = ? AND node_name = ?", (target, local_node))
         return len(matched)

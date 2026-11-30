@@ -44,7 +44,7 @@ def row(name, value, unit=""):
     print(f"| {name} | {value}{unit} |")
 
 
-def status_apps(chats=200, monitors=3):
+def status_apps(chats=200, monitors=3, sent_ago=600):
     rpc = MagicMock()
     rpc.get_existing_msg_ids.side_effect = lambda acc, ids: list(ids)
     rpc.get_basic_chat_info.side_effect = lambda acc, chat: {"name": f"Chat {chat}"}
@@ -56,7 +56,7 @@ def status_apps(chats=200, monitors=3):
         for m in range(monitors):
             database.add_resource(chat, f"https://m{m}.chat{chat}.example.org/", f"M{m}", "http")
         state = bot.build_status_state(chat, chat_name=f"Chat {chat}")
-        database.set_chat_webxdc(chat, chat * 10, bot.status_state_hash(state), NOW - 600)
+        database.set_chat_webxdc(chat, chat * 10, bot.status_state_hash(state), NOW - sent_ago)
         database.set_chat_status_line(chat, chat * 10 + 1, bot._status_line_hash(bot.status_line_text(state)))
         for key, value in (("app_version", str(bot.WEBXDC_APP_VERSION)), ("posted_at", str(NOW - 3600)),
                            ("update_count", "5"), ("full_state_hash", bot.status_full_state_hash(state)),
@@ -74,9 +74,15 @@ def status_apps(chats=200, monitors=3):
         one_pass(NOW + 30)
     calls = sum(len(c) for c in (rpc.get_existing_msg_ids.call_args_list, rpc.get_basic_chat_info.call_args_list,
                                  rpc.get_chat_contacts.call_args_list))
-    row(f"status apps, {chats} chats: database connections per 30 s pass", m.connections)
-    row(f"status apps, {chats} chats: core RPC calls per 30 s pass", calls)
-    row(f"status apps, {chats} chats: CPU per pass", f"{m.cpu * 1000:.0f}", " ms")
+    label = f"status apps, {chats} chats, last sent {sent_ago // 60} min ago"
+    row(f"{label}: database connections per 30 s pass", m.connections)
+    row(f"{label}: core RPC calls per 30 s pass", calls)
+    row(f"{label}: CPU per pass", f"{m.cpu * 1000:.0f}", " ms")
+
+
+def status_apps_old():
+    """The same chats, last sent longer ago than the 30 min refresh period (nothing changes, so nothing is sent)."""
+    status_apps(sent_ago=4000)
 
 
 def batch_parse(count=100, dns_ms=5):
@@ -188,14 +194,15 @@ def admin_contact_miss(contacts=100, ticks=120):
 
 
 def main():
-    with tempfile.TemporaryDirectory() as tmp:
-        database.DB_PATH = str(Path(tmp) / "bench.db")
-        database.init_db()
-        print(f"Version {bot.VERSION}\n\n| Measurement | Value |\n|---|---|")
-        for step in (status_apps, batch_parse, metrics, quorum, status_page, ping_baselines, user_chat_trim,
-                     admin_contact_miss):
+    print(f"Version {bot.VERSION}\n\n| Measurement | Value |\n|---|---|")
+    for step in (status_apps, status_apps_old, batch_parse, metrics, quorum, status_page, ping_baselines,
+                 user_chat_trim, admin_contact_miss):
+        with tempfile.TemporaryDirectory() as tmp:  # a fresh database for each measurement
+            database.close_db()
+            database.DB_PATH = str(Path(tmp) / "bench.db")
+            database.init_db()
             step()
-        database.close_db()
+            database.close_db()
 
 
 if __name__ == "__main__":

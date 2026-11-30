@@ -606,6 +606,214 @@ class MirroredTargets(Base):
         self.assertEqual(database.get_peer("peer@example.org")["chat_id"], 700)
 
 
+# ---- review of PR #5 ---------------------------------------------------------------------------
+
+class RequestersGetResults(Base):
+    URL = "https://shared.example.org/"
+
+    def target(self, url=None, **kw):
+        return dict({"url": url or self.URL, "name": "n", "type": "http", "expected_keyword": None}, **kw)
+
+    def test_two_peers_alternating_the_same_url_both_get_results(self):
+        for _ in range(3):
+            database.save_probe_targets_batch([self.target()], "a@example.org")
+            database.save_probe_targets_batch([self.target()], "b@example.org")
+        self.assertEqual(sorted(database.get_probe_requesters()[self.URL]), ["a@example.org", "b@example.org"])
+        self.assertEqual(len(database.get_active_probe_targets()), 1)
+
+    def test_second_peer_cannot_change_settings_or_squat_after_the_owner_stops(self):
+        database.save_probe_targets_batch([self.target(type="http", expected_keyword="ok")], "a@example.org")
+        database.save_probe_targets_batch([self.target(type="tcp", expected_keyword="evil")], "b@example.org")
+        row = database.get_active_probe_targets()[0]
+        self.assertEqual((row["source_peer"], row["type"], row["expected_keyword"]), ("a@example.org", "http", "ok"))
+        # b keeps the target alive for itself (last_seen moves) without changing it
+        with database._writer_transaction() as conn:
+            conn.execute("UPDATE probe_targets SET last_seen = last_seen - 3 * 86400")
+            conn.execute("UPDATE probe_target_requesters SET last_seen = last_seen - 3 * 86400 WHERE peer = 'a@example.org'")
+        database.save_probe_targets_batch([self.target(type="tcp", expected_keyword="b")], "b@example.org")
+        row = database.get_active_probe_targets()[0]
+        self.assertEqual((row["source_peer"], row["type"]), ("b@example.org", "tcp"))  # the stale owner is replaced
+        self.assertEqual(database.get_probe_requesters()[self.URL], ["b@example.org"])  # a stopped asking
+
+    def test_cap_counts_per_requester_and_shared_urls_cost_no_total_slot(self):
+        urls = [f"https://u{i}.example.org/" for i in range(200)]
+        database.save_probe_targets_batch([self.target(u) for u in urls], "a@example.org")
+        database.save_probe_targets_batch([self.target(u) for u in urls], "b@example.org")  # same 200 urls
+        database.save_probe_targets_batch([self.target("https://extra.example.org/")], "b@example.org")  # 201st for b
+        self.assertEqual(len(database.get_active_probe_targets()), 200)
+        self.assertEqual(sum("b@example.org" in v for v in database.get_probe_requesters().values()), 200)
+        with patch.object(database, "MAX_PROBE_TARGETS_TOTAL", 200):
+            database.save_probe_targets_batch([self.target("https://over.example.org/")], "c@example.org")
+            database.save_probe_targets_batch([self.target(urls[0])], "c@example.org")  # known url: no slot needed
+        self.assertEqual(len(database.get_active_probe_targets()), 200)
+        self.assertIn("c@example.org", database.get_probe_requesters()[urls[0]])
+
+    def test_removing_a_peer_keeps_targets_another_peer_asked_for(self):
+        database.add_or_update_peer("a@example.org", "A", 701)
+        database.add_or_update_peer("b@example.org", "B", 702)
+        database.save_probe_targets_batch([self.target(), self.target("https://only-a.example.org/")], "a@example.org")
+        database.save_probe_targets_batch([self.target()], "b@example.org")
+        database.remove_peer("a@example.org")
+        rows = {r["url"]: r["source_peer"] for r in database.get_active_probe_targets()}
+        self.assertEqual(rows, {self.URL: "b@example.org"})
+
+    def test_requesters_follow_a_peer_to_a_new_address(self):
+        database.add_or_update_peer("old@example.org", "P", 700, fingerprint="AB" * 20)
+        database.save_probe_targets_batch([self.target()], "old@example.org")
+        database.bind_peer_identity("old@example.org", new_email="new@example.org")
+        self.assertEqual(database.get_probe_requesters()[self.URL], ["new@example.org"])
+
+    def test_migration_from_a_3_0_9_database_makes_the_owner_the_first_requester(self):
+        database.save_probe_targets_batch([self.target()], "a@example.org")
+        with database._writer_transaction() as conn:
+            conn.execute("DROP TABLE probe_target_requesters")  # a 3.0.9 database has no such table
+        database.close_db()
+        database.init_db()
+        self.assertEqual(database.get_probe_requesters(), {self.URL: ["a@example.org"]})
+        database.init_db()  # idempotent
+        self.assertEqual(database.get_probe_requesters(), {self.URL: ["a@example.org"]})
+
+    def test_telemetry_pass_reads_requesters_once_for_150_targets_and_8_peers(self):
+        peers = [f"p{i}@example.org" for i in range(8)]
+        for i, email in enumerate(peers):
+            database.add_or_update_peer(email, f"P{i}", 800 + i)
+        urls = [f"https://t{i}.example.org/" for i in range(150)]
+        for i, email in enumerate(peers):  # every peer asks for 100 urls; each url has about 5 requesters
+            database.save_probe_targets_batch([self.target(urls[(i * 17 + k) % 150]) for k in range(100)], email)
+        sent = {}
+        connections = self.count_connections()
+        bot._telemetry_sent_at.clear()
+        with patch.object(bot, "dc_bot_instance", MagicMock()), patch.object(bot, "dc_accid", 1), \
+             patch("bot._get_self_addr", return_value="me@example.org"), \
+             patch("bot._resolve_peer_chat_id", AsyncMock(side_effect=lambda p: p["chat_id"])), \
+             patch.object(database, "get_probe_requesters", wraps=database.get_probe_requesters) as read, \
+             patch("bot._dc_send_msg_with_stats", side_effect=lambda b, a, chat, m, **kw: sent.__setitem__(chat, m.text)):
+            asyncio.run(bot.broadcast_telemetry_to_peers())
+        self.assertEqual(read.call_count, 1)
+        self.assertLessEqual(connections.call_count, 8)  # not one per target or per peer
+        self.assertEqual(sorted(sent), [800 + i for i in range(8)])
+        for i, text in sent.items():
+            got = {m["url"] for m in json.loads(text.split("\n")[1])["metrics"]}
+            want = {urls[((i - 800) * 17 + k) % 150] for k in range(100)}
+            self.assertEqual(got, want)
+
+
+class StatusAppsOldLastSend(StatusAppsAtScale):
+    """The chat was last sent long ago and nothing changed: a full state is built once per refresh period,
+    not on every 30 s pass (3.1.0 as first released did it every pass)."""
+
+    def build(self):
+        super().build()
+        for chat in range(1000, 1000 + self.CHATS):
+            with database._writer_transaction() as conn:
+                conn.execute("UPDATE chats SET webxdc_last_sent_at = ? WHERE dc_chat_id = ?", (NOW - 4000, chat))
+
+    def test_200_chats_unchanged_cost_a_handful_of_queries_and_one_rpc_call(self):
+        self.build()
+        connections = self.count_connections()
+        self.run_pass()
+        for step in range(1, 5):  # the next passes, 30 s apart, inside the refresh period
+            self.rpc.reset_mock()
+            connections.reset_mock()
+            queue = self.run_pass(NOW + 30 * step)
+            queue.assert_not_called()
+            self.assertLessEqual(connections.call_count, 6, f"pass {step}")
+            self.assertEqual(self.rpc.get_basic_chat_info.call_count, 0)
+        connections.reset_mock()
+        self.run_pass(NOW + bot.STATUS_REFRESH_SECONDS + 60)  # once per refresh period it is evaluated again
+        self.assertGreater(connections.call_count, 6)
+
+
+class BatchPayloadsNeedAVerifiedSender(Base):
+    def event(self, tag, size, padlock=True):
+        client = MagicMock()
+        client.rpc.get_contact.return_value.address = "stranger@example.org"
+        client.rpc.get_basic_chat_info.return_value = {"chat_type": "Single"}
+        event = MagicMock()
+        event.msg.from_id, event.msg.chat_id, event.msg.is_info, event.msg.show_padlock = 42, 50, False, padlock
+        event.msg.text = f"[UPTIME_PEER_{tag}]" + "[0]," * (size // 4) + f"[/UPTIME_PEER_{tag}]"
+        return client, event
+
+    def test_unverified_sender_big_batch_is_not_parsed(self):
+        for tag in ("CHECK_BATCH_REQ", "CHECK_BATCH_RESP"):
+            client, event = self.event(tag, 3 * 1024 * 1024)
+            with patch("bot.json.loads") as parse:
+                bot.on_new_message(client, 1, event)
+            parse.assert_not_called()
+
+    def test_oversize_batch_from_a_peer_is_not_parsed_either(self):
+        database.add_or_update_peer("stranger@example.org", "S", 50)
+        for tag in ("CHECK_BATCH_REQ", "CHECK_BATCH_RESP"):
+            client, event = self.event(tag, bot.PEER_BATCH_MAX_BYTES + 1000)
+            with patch("bot.json.loads") as parse:
+                bot.on_new_message(client, 1, event)
+            parse.assert_not_called()
+
+
+class AdminBindNotice(Base):
+    def test_notice_also_goes_to_the_stored_admin_chat_and_is_logged_as_error(self):
+        database.set_admin_email("owner@example.org")
+        database.set_config("admin_chat_id", "777")
+        client = MagicMock()
+        client.rpc.get_contact.return_value.address = "owner@example.org"
+        msg = MagicMock(show_padlock=True, from_id=42, chat_id=50)
+        with patch("bot._get_contact_fingerprint", return_value="AB" * 20), \
+             patch.object(bot, "_dc_send_msg_with_stats") as send, self.assertLogs(bot.logger, level="ERROR") as logs:
+            self.assertTrue(bot._is_dc_admin(client, 1, 42, msg=msg))
+        self.assertEqual(sorted(c.args[2] for c in send.call_args_list), [50, 777])
+        self.assertIn("owner@example.org", "\n".join(logs.output))
+
+
+class UnencryptedAckDoesNotMoveChat(Base):
+    def test_hello_ack_without_padlock_keeps_the_peers_chat(self):
+        database.add_or_update_peer("peer@example.org", "Peer", 700)
+        client = MagicMock()
+        client.rpc.get_contact.return_value.address = "peer@example.org"
+        client.rpc.get_basic_chat_info.return_value = {"chat_type": "Single"}
+        event = MagicMock()
+        event.msg.from_id, event.msg.chat_id, event.msg.is_info, event.msg.show_padlock = 42, 999, False, False
+        event.msg.text = '[UPTIME_PEER_HELLO_ACK]{"node_name": "Peer"}[/UPTIME_PEER_HELLO_ACK]'
+        bot.on_new_message(client, 1, event)
+        self.assertEqual(database.get_peer("peer@example.org")["chat_id"], 700)
+
+
+class PingBaselineThreading(Base):
+    def setUp(self):
+        super().setUp()
+        for name in ("_ping_baseline_cache", "_ping_baseline_dirty", "_ping_baseline_stored_at"):
+            getattr(bot, name).clear()
+
+    def test_cache_miss_reads_off_the_loop_and_the_cache_is_written_on_it(self):
+        threads = []
+        database.set_ping_baselines({"198.51.100.5": 12.0})
+        real = database.get_ping_baseline
+
+        async def go():
+            loop_thread = threading.current_thread()
+            with patch.object(database, "get_ping_baseline", side_effect=lambda ip: (threads.append(threading.current_thread()), real(ip))[1]):
+                self.assertTrue(await bot._load_ping_baseline("198.51.100.5"))
+                bot.note_ping_sample("198.51.100.5", 12, False)  # hit: no read at all
+            return loop_thread
+
+        loop_thread = asyncio.run(go())
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], loop_thread)
+        self.assertEqual(bot._ping_baseline_cache["198.51.100.5"], 12.0)
+
+    def test_failed_read_is_not_cached_and_does_not_teach_the_baseline(self):
+        with patch.object(database, "get_ping_baseline", side_effect=RuntimeError("busy")):
+            self.assertFalse(asyncio.run(bot._load_ping_baseline("198.51.100.6")))
+        self.assertNotIn("198.51.100.6", bot._ping_baseline_cache)
+
+    def test_a_value_written_while_the_batch_is_stored_is_not_lost(self):
+        bot.note_ping_sample("198.51.100.7", 20, False)
+        batch = bot.take_dirty_ping_baselines()
+        bot.note_ping_sample("198.51.100.8", 30, False)  # arrives while `batch` is being written
+        bot.store_ping_baselines(batch)
+        self.assertIn("198.51.100.8", bot._ping_baseline_dirty)
+        self.assertEqual(database.get_ping_baseline("198.51.100.7"), 20.0)
+
+
 class Release(Base):
     def test_version_has_a_changelog_section(self):
         self.assertEqual(bot.VERSION, "3.1.0")

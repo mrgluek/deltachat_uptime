@@ -155,6 +155,7 @@ class TestEscalatingHold(_DbCase):
     def test_survives_a_restart(self):
         now = time.time()
         self._vote("up", now)
+        bot._held_write_executor.submit(lambda: None).result()  # the held-report write is queued in the background
         bot._lone_reporters.clear()
         bot._lone_reporters_loaded = False  # as after a restart
         self.assertTrue(bot.report_held(self.URL, "PL", now + 60))

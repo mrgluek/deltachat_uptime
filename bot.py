@@ -85,8 +85,10 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.0.9"
+VERSION = "3.1.0"
 SYNC_MAX_BYTES = 64 * 1024
+PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
+PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
 # 200 metrics / 100 cross-checks, including JSON's twelve-byte astral Unicode escaping at field limits.
 PEER_MAX_BYTES = 8 * 1024 * 1024
 DNS_DEADLINE = 5.0
@@ -277,7 +279,7 @@ def command_budget(handler):
     @functools.wraps(handler)
     def guarded(bot, accid, event):
         msg = event.msg
-        if _is_dc_admin(bot, accid, msg.from_id):
+        if _is_dc_admin(bot, accid, msg.from_id, msg=msg):
             return handler(bot, accid, event)
         now = time.monotonic()
         key = (accid, msg.chat_id, msg.from_id)
@@ -957,6 +959,7 @@ _admin_chat_membership_cache = {}  # chat_id -> (checked_at, admin_is_member)
 
 _admin_contact_cache = {"at": 0.0, "id": None}
 ADMIN_CONTACT_TTL = 600
+ADMIN_CONTACT_MISS_TTL = 300  # "not found" is cached too: a miss scans every contact (2 RPC calls each)
 
 
 def _admin_contact_id(bot, accid):
@@ -971,6 +974,10 @@ def _admin_contact_id(bot, accid):
         return _admin_contact_cache["id"]
     email, fp = database.get_effective_admin()
     if not email or bot is None or accid is None:
+        return None
+    # A miss for the same admin identity is remembered for a while (a changed admin or key is looked up at once)
+    if (not _admin_contact_cache["id"] and _admin_contact_cache.get("miss_key") == (accid, email, fp)
+            and now - _admin_contact_cache["at"] < ADMIN_CONTACT_MISS_TTL):
         return None
     # Read once for the loops below; a substring search of the whole encryption info would also
     # match a contact who put the admin's fingerprint into their display name
@@ -1019,7 +1026,7 @@ def _admin_contact_id(bot, accid):
             found = bot.rpc.lookup_contact_id_by_addr(accid, email)  # older cores: one contact per address
         except Exception as e:
             logger.debug(f"Could not look up admin contact: {e}")
-    _admin_contact_cache.update(at=now, id=found)
+    _admin_contact_cache.update(at=now, id=found, miss_key=None if found else (accid, email, fp))
     return found
 
 
@@ -1060,6 +1067,7 @@ CHAT_AUDIT_INTERVAL = 3600
 # by delete_device_after (for incident edits in user chats), they piled up to ~65k
 # messages and a 175 MB database, and the core spent ~0.5 s CPU per message instead of ~0.1 s.
 PEER_CHAT_TRIM_INTERVAL = 600
+USER_CHAT_TRIM_INTERVAL = 3600  # about 2 core calls per chat per pass, over every chat the bot has ever had
 PEER_CHAT_KEEP = 20       # newest messages left in each peer chat (a reply may still be on its way)
 PEER_CHAT_TRIM_CHUNK = 50
 
@@ -2196,14 +2204,22 @@ def _clean_peer_result(item, node_name: str, url: str) -> dict:
             "error_msg": str(error_msg)[:500] if error_msg else None, "node_name": node_name}
 
 
+def _caps_for_chat(chat_id, fallback=None) -> list[str]:
+    """Capabilities announced to the peer of a chat (database reads: call through run_db from the loop)."""
+    return _own_peer_caps(database.get_peer_by_chat_id(chat_id) or fallback)
+
+
 async def _answer_batch_cross_check(bot, accid, chat_id: int, req_id: str, targets: list, concurrency=1,
                                     *, fingerprint=None, via="mail") -> None:
     """Run only the workers reserved at admission, with no task per waiting target."""
 
+    # One read for the whole batch (up to 100 targets), not one per target
+    ignored = await asyncio.to_thread(database.ignored_probe_urls, [t["url"] for t in targets if t is not None])
+
     async def one(t):
         if t is None:
             return {"status": "skip", "latency_ms": None, "error_msg": "Target refused"}
-        if await asyncio.to_thread(database.is_probe_target_ignored, t["url"]):
+        if t["url"] in ignored:
             # /probeignore: e.g. blocked in this node's region. Abstain instead of voting "down".
             return {"status": "skip", "latency_ms": None, "error_msg": "Ignored on this node (/probeignore)"}
         is_up, error_msg, latency_ms = await run_single_check(t)
@@ -2221,8 +2237,8 @@ async def _answer_batch_cross_check(bot, accid, chat_id: int, req_id: str, targe
                 answers[index] = {"status": "unknown", "latency_ms": None, "error_msg": str(exc)[:200]}
 
     await asyncio.gather(*(worker() for _ in range(min(concurrency, len(targets)))))
-    peer = database.get_peer_by_chat_id(chat_id)
-    payload = {"req_id": req_id, "node_name": database.get_local_node_name(), "caps": _own_peer_caps(peer),
+    caps = await run_db(_caps_for_chat, chat_id)
+    payload = {"req_id": req_id, "node_name": database.get_local_node_name(), "caps": caps,
                "results": answers}
     # The requester waits CROSS_CHECK_BATCH_TIMEOUT from sending; a later answer is ignored there
     destination = _PeerDestination(bot, accid, chat_id, fingerprint=fingerprint, via=via)
@@ -2245,7 +2261,9 @@ def _parse_batch_targets(raw) -> list:
             targets.append(None)
             continue
         url, check_type = str(t.get("url") or ""), str(t.get("type") or "http")
-        if check_type not in ("http", "tcp", "ping", "smtp") or not is_safe_target_url(url, check_type):
+        # Format and literal IPs only: no DNS here (this runs on the database pool). A name that resolves
+        # to a private address is refused by run_single_check at the pinned connection, under its deadline.
+        if check_type not in ("http", "tcp", "ping", "smtp") or not is_safe_target_url(url, check_type, resolve_dns=False):
             targets.append(None)
             continue
         kw = t.get("expected_keyword")
@@ -2541,6 +2559,7 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
     resources = await asyncio.to_thread(database.get_all_resources)
     resources = await asyncio.to_thread(_filter_peer_shareable_resources, dc_bot_instance, dc_accid, resources or [])
     probe_targets = await asyncio.to_thread(database.get_active_probe_targets)
+    requesters = await asyncio.to_thread(database.get_probe_requesters) if probe_targets else {}  # one query for all
     has_carrier = any(peer.get("rt_msg_id") for peer in peers)
     if not resources and not probe_targets and not (has_carrier or _peer_rt_links or _telemetry_rt_peers):
         return
@@ -2566,21 +2585,24 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
             "last_checked": r.get("last_checked") or now
         })
 
-    # 2. Results for probe targets, grouped by the peer that requested them
+    # 2. Results for probe targets, for every peer that asked for them (not only the one that owns the settings)
     probe_by_source = {}
     for pt in probe_targets or []:
         url = pt.get("url")
-        source = (pt.get("source_peer") or "").lower()
-        if not url or not source or url in shared_urls:
+        if not url or url in shared_urls:
             continue
-        probe_by_source.setdefault(source, []).append({
+        asked = requesters.get(url) or [pt.get("source_peer")]
+        item = {
             "url": url,
             "type": pt.get("type") or "http",
             "expected_keyword": pt.get("expected_keyword"),
             "status": pt.get("last_status") or "unknown",
             "latency_ms": pt.get("last_latency_ms"),
             "last_checked": pt.get("last_checked") or now
-        })
+        }
+        for source in {(a or "").lower() for a in asked}:
+            if source:
+                probe_by_source.setdefault(source, []).append(item)
 
     self_addr = _get_self_addr(dc_bot_instance, dc_accid)
     node_name = database.get_local_node_name()
@@ -3291,14 +3313,30 @@ def confirm_degraded(ip: str, bad: bool, now: float = None) -> bool:
         _ping_bad_streaks.pop(ip, None)
         return False
     since, count = _ping_bad_streaks.get(ip, (now, 0))
-    _ping_bad_streaks[ip] = (since, count + 1)
+    _bounded_put(_ping_bad_streaks, ip, (since, count + 1))
     return count + 1 >= DEGRADED_MIN_SAMPLES and now - since >= DEGRADED_MIN_DURATION
+
+
+PING_STATE_MAX = 5000            # entries in each per-address ping dictionary
+PING_BASELINE_TOUCH = 86400      # a steady baseline is re-stamped this often, so the 30-day cleanup keeps it
+_ping_baseline_dirty = {}        # ip -> baseline waiting for the next batched write
+_ping_baseline_stored_at = {}    # ip -> time.time() of the last write
+
+
+def _bounded_put(table: dict, key, value, limit: int | None = None) -> None:
+    """table[key] = value, dropping the oldest entries beyond `limit` (default PING_STATE_MAX;
+    dicts keep insertion order)."""
+    limit = PING_STATE_MAX if limit is None else limit
+    table.pop(key, None)
+    table[key] = value
+    while len(table) > limit:
+        del table[next(iter(table))]
 
 
 def get_ping_baseline(ip: str) -> float | None:
     if ip not in _ping_baseline_cache:
         try:
-            _ping_baseline_cache[ip] = database.get_ping_baseline(ip)
+            _bounded_put(_ping_baseline_cache, ip, database.get_ping_baseline(ip))
         except Exception as e:
             logger.debug(f"Could not read the ping baseline of {ip}: {e}")
             return None
@@ -3306,16 +3344,56 @@ def get_ping_baseline(ip: str) -> float | None:
 
 
 def note_ping_sample(ip: str, sample_ms: int, degraded: bool) -> None:
-    usual = get_ping_baseline(ip)
+    """Updates the usual round trip of ip in memory; the database write is batched (flush_ping_baselines).
+    Runs on the event loop, which is the only writer of the ping dictionaries; the baseline is loaded
+    before (see `_load_ping_baseline`), so no database read happens here."""
+    usual = _ping_baseline_cache[ip] if ip in _ping_baseline_cache else get_ping_baseline(ip)
     new = next_ping_baseline(usual, sample_ms, degraded)
-    if new is None or new == usual:
+    if new is None:
         return
-    _ping_baseline_cache[ip] = new
-    if usual is None or abs(new - usual) >= 0.5:  # no write for every sub-millisecond drift
+    now = time.time()
+    if new != usual:
+        _bounded_put(_ping_baseline_cache, ip, new)
+    if (usual is None or abs(new - usual) >= 0.5  # no write for every sub-millisecond drift
+            or now - _ping_baseline_stored_at.get(ip, 0) >= PING_BASELINE_TOUCH):
+        _bounded_put(_ping_baseline_dirty, ip, _ping_baseline_cache.get(ip, new))
+        _bounded_put(_ping_baseline_stored_at, ip, now)
+
+
+async def _load_ping_baseline(ip: str) -> bool:
+    """Makes sure the baseline of ip is in the cache: the read runs on a thread, the cache is written here
+    on the loop. False when the read failed (the sample is then not used to teach the baseline)."""
+    if ip in _ping_baseline_cache:
+        return True
+    try:
+        value = await asyncio.to_thread(database.get_ping_baseline, ip)
+    except Exception as e:
+        logger.debug(f"Could not read the ping baseline of {ip}: {e}")
+        return False
+    _bounded_put(_ping_baseline_cache, ip, value)
+    return True
+
+
+def take_dirty_ping_baselines() -> dict:
+    """The baselines waiting to be written, removed from the queue in one step (call on the loop)."""
+    batch = dict(_ping_baseline_dirty)
+    _ping_baseline_dirty.clear()
+    return batch
+
+
+def store_ping_baselines(batch: dict) -> int:
+    if batch:
         try:
-            database.set_ping_baseline(ip, new)
+            database.set_ping_baselines(batch)
         except Exception as e:
-            logger.debug(f"Could not store the ping baseline of {ip}: {e}")
+            logger.debug(f"Could not store {len(batch)} ping baselines: {e}")
+    return len(batch)
+
+
+def flush_ping_baselines() -> int:
+    """Takes and writes the changed baselines in one transaction (the scheduler splits it: take on the
+    loop, write on the database pool)."""
+    return store_ping_baselines(take_dirty_ping_baselines())
 
 
 _TRACE_HOP_RE = re.compile(r"^\s*(\d+)\s+(.*)$")
@@ -3384,7 +3462,7 @@ async def _trace_path(ip: str) -> None:
         logger.debug("traceroute is not installed: degraded ping results come without a path hint")
     except Exception as e:
         logger.debug(f"traceroute to {ip} failed: {e}")
-    _path_traces[ip] = (time.time(), summary)
+    _bounded_put(_path_traces, ip, (time.time(), summary), 2000)
 
 
 def path_trace_hint(ip: str) -> str:
@@ -3394,7 +3472,10 @@ def path_trace_hint(ip: str) -> str:
     if not cached or time.time() - cached[0] >= PATH_TRACE_TTL:
         task = _path_trace_tasks.get(ip)
         if task is None or task.done():
-            _path_trace_tasks[ip] = asyncio.create_task(_trace_path(ip))
+            for done in [k for k, t in _path_trace_tasks.items() if t.done()] if len(_path_trace_tasks) >= 200 else ():
+                del _path_trace_tasks[done]
+            if len(_path_trace_tasks) < 200:  # at most 200 traceroutes at a time
+                _path_trace_tasks[ip] = asyncio.create_task(_trace_path(ip))
     return redact_private_hops(cached[1]) if cached else ""
 
 
@@ -3755,17 +3836,35 @@ def _get_contact_fingerprint(bot, accid, contact_id, contact=None):
     """The contact's key fingerprint, or None; see dc_fingerprint. `contact` is unused, kept for callers."""
     return dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
 
-def _is_dc_admin(bot, accid, contact_id, chat_id: int = None):
+def _monitor_sender(bot, accid, msg) -> tuple[str | None, bool]:
+    """(sender address, is admin) of a message that adds monitors, for the per-host and per-sender limits."""
     try:
+        contact = bot.rpc.get_contact(accid, msg.from_id)
+        addr = getattr(contact, "address", None) or (contact.get("address") if isinstance(contact, dict) else None)
+    except Exception:
+        addr = None
+    return (addr.lower() if isinstance(addr, str) and addr else None), _is_dc_admin(bot, accid, msg.from_id, msg=msg)
+
+
+def _is_dc_admin(bot, accid, contact_id, chat_id: int = None, *, msg=None):
+    """True when the sender is the administrator.
+
+    Needs an end-to-end encrypted message (`msg.show_padlock`) and a stored key fingerprint: an
+    address alone is only a claim in a mail header. When only an address is stored, the key of the
+    first encrypted message from that address is bound as the admin's key and the admin is told.
+    Callers without a message (msg=None) are refused."""
+    try:
+        if msg is None or not getattr(msg, "show_padlock", False):
+            return False
         contact = None
         try:
             contact = bot.rpc.get_contact(accid, contact_id)
         except Exception:
             pass
-        
+
         admin_email, admin_fp = database.get_effective_admin()
+        c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
         if admin_fp:
-            c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
             if not c_fp:
                 _log_missing_admin_fingerprint(accid, contact_id)
                 return False
@@ -3775,14 +3874,27 @@ def _is_dc_admin(bot, accid, contact_id, chat_id: int = None):
                 return True
             logger.warning(f"Admin fingerprint mismatch for contact {contact_id}")
             return False
-        
-        if contact:
-            sender_email = contact.address
-            if admin_email and admin_email.lower() == sender_email.lower():
-                if chat_id:
-                    database.set_config("admin_chat_id", str(chat_id))
-                return True
-            
+
+        sender_email = getattr(contact, "address", None) or (contact.get("address") if isinstance(contact, dict) else None)
+        if admin_email and sender_email and admin_email.lower() == sender_email.lower():
+            if not c_fp:
+                _log_missing_admin_fingerprint(accid, contact_id)
+                return False
+            stored_chat = database.get_config("admin_chat_id")
+            if database.bind_admin_fingerprint(admin_email, c_fp):
+                logger.error("Admin key %s bound to %s on its first encrypted message (chat %s)",
+                             c_fp[-8:], admin_email, msg.chat_id)
+                notice = (f"🔐 Admin key bound: `{c_fp[-8:]}`. From now on admin commands need this key "
+                          "and an encrypted message. If this was not you, run `set_admin.py --reset` on the server.")
+                targets = [msg.chat_id]
+                if stored_chat and stored_chat.isdigit() and int(stored_chat) != msg.chat_id:
+                    targets.append(int(stored_chat))  # the admin's known chat, in case the binder is not the admin
+                for target in targets:
+                    _dc_send_msg_with_stats(bot, accid, target, MsgData(text=notice),
+                                            priority=PRIO_REPLY, label="admin key bound")
+            if chat_id:
+                database.set_config("admin_chat_id", str(chat_id))
+            return True
     except Exception as e:
         logger.error(f"Error during admin verification: {e}")
     return False
@@ -4184,6 +4296,26 @@ async def _annotate_block(resource, result):
     return (is_up, blockcheck.with_tag(tag, error), latency) if tag else result
 
 
+PROBE_ONLY_PER_HOST_PER_MINUTE = max(1, int(os.environ.get("PROBE_ONLY_PER_HOST_PER_MINUTE", "6")))
+
+
+def probe_host_allowed(starts: dict, url: str, now: float) -> bool:
+    """Rate limit for targets mirrored from peers: at most PROBE_ONLY_PER_HOST_PER_MINUTE checks a minute
+    against one host, however many URLs of it the peers send. A target that is refused stays due and
+    goes out in a later pass. `starts` is {host: [start times]}; the entry is recorded when allowed."""
+    host = database.target_host(url) or url
+    recent = [t for t in starts.get(host, ()) if now - t < 60]
+    if len(recent) >= PROBE_ONLY_PER_HOST_PER_MINUTE:
+        starts[host] = recent
+        return False
+    recent.append(now)
+    starts[host] = recent
+    if len(starts) > 2000:  # hosts that have not been probed for a minute
+        for stale in [h for h, ts in starts.items() if not ts or now - ts[-1] >= 60]:
+            del starts[stale]
+    return True
+
+
 async def run_single_check(resource, session=None, *, keyword_error_limit=VOTE_ERROR_STORAGE_MAX) -> tuple[bool, str, int | None]:
     # A single monotonic deadline includes DNS, all redirects, fallback, reads and cleanup.
     started = time.monotonic()
@@ -4394,11 +4526,14 @@ async def _run_single_check(resource, session, keyword_error_limit):
                 elapsed_ms = int((time.time() - start_time) * 1000)
                 return False, f"Ping failed: {ping_error}" if ping_error else "Timeout", elapsed_ms
             rtts_ms = [max(1, int(r * 1000)) for r in rtts]
-            usual = await asyncio.to_thread(get_ping_baseline, host)
+            # Memory only once the baseline is cached; the database is read on the first sample of an address
+            baseline_known = await _load_ping_baseline(host)
+            usual = _ping_baseline_cache.get(host)
             state, details = assess_ping(rtts_ms, PING_COUNT, usual)
             latency_ms = int(statistics.median(rtts_ms))
             bad = state == CHECK_DEGRADED
-            await asyncio.to_thread(note_ping_sample, host, latency_ms, bad)  # a bad series never teaches the baseline
+            if baseline_known:
+                note_ping_sample(host, latency_ms, bad)  # a bad series never teaches the baseline; the write is batched
             if bad and not confirm_degraded(host, True):
                 state = True  # not yet: reachable, the details still say how slow
             elif not bad:
@@ -4800,12 +4935,12 @@ def note_lone_reporter(url: str, reporter: str, votes: list[dict], now: float = 
         streak += 1
     elif status in ("down", "degraded"):
         if held.pop((url, reporter), None):
-            _db_quietly(database.delete_held_report, url, reporter)
+            _db_in_background(database.delete_held_report, url, reporter)
         return False
     else:
         return False  # no answer: nothing learned
     held[(url, reporter)] = (now + hold, streak)
-    _db_quietly(database.set_held_report, url, reporter, now + hold, streak)
+    _db_in_background(database.set_held_report, url, reporter, now + hold, streak)
     stat_event("held")
     if len(held) > 5000:
         for key in [k for k, (u, _) in held.items() if now - u > UNCONFIRMED_REPORT_HOLD_MAX]:
@@ -4820,6 +4955,18 @@ def _db_quietly(fn, *args) -> None:
         fn(*args)
     except Exception as e:
         logger.debug(f"{fn.__name__} failed: {e}")
+
+
+# One thread, so the persisted held-report writes keep their order; the event loop never waits for the writer lock
+_held_write_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="uptime_held")
+
+
+def _db_in_background(fn, *args) -> None:
+    """Fire-and-forget write for state that memory already holds (it is only persisted for restarts)."""
+    try:
+        _held_write_executor.submit(_db_quietly, fn, *args)
+    except RuntimeError:  # executor shut down
+        _db_quietly(fn, *args)
 
 
 def _vote_grid_tick(earliest, interval):
@@ -4869,19 +5016,44 @@ def _take_peer_suspect(rep: dict) -> str | None:
         return entry[1]
 
 
-async def _quorum_resource_ids(group: list[dict]) -> set:
+QUORUM_CONTEXT_TTL = 10.0
+_quorum_ctx = {"at": float("-inf"), "live": False, "modes": {}, "shared": {}}
+_quorum_ctx_lock = threading.Lock()
+
+
+def _quorum_resource_ids_sync(group: list[dict]) -> set:
     """Monitors of this target decided by quorum: chat mode quorum, live peers exist and the monitor
-    may be sent to peers (/peershare) - otherwise there is nobody to vote, and this node decides."""
-    peers = await asyncio.to_thread(database.get_all_peers)
-    if not any(not p.get("is_offline") for p in peers or []):
+    may be sent to peers (/peershare) - otherwise there is nobody to vote, and this node decides.
+
+    The peer list, each chat's alert mode and its share scope are kept for QUORUM_CONTEXT_TTL: this runs
+    for every failing target on every check, and a mass outage would repeat the same reads per target."""
+    with _quorum_ctx_lock:  # only the refresh is locked: the per-chat reads below may call the core
+        ctx = _quorum_ctx
+        now = time.monotonic()
+        if now - ctx["at"] >= QUORUM_CONTEXT_TTL or ctx.get("generation") != database.quorum_generation:
+            generation = database.quorum_generation
+            peers = database.get_all_peers()
+            ctx.update(at=now, generation=generation, live=any(not p.get("is_offline") for p in peers or []),
+                       modes={}, shared={})
+        live, modes, shared = ctx["live"], ctx["modes"], ctx["shared"]
+    if not live:
         return set()
-    modes = {chat: await asyncio.to_thread(database.get_chat_alert_mode, chat)
-             for chat in {r["dc_chat_id"] for r in group}}
-    candidates = [r for r in group if modes[r["dc_chat_id"]] == "quorum"]
-    if not candidates:
-        return set()
-    shareable = await asyncio.to_thread(_filter_peer_shareable_resources, dc_bot_instance, dc_accid, candidates)
-    return {r["id"] for r in shareable}
+    result = set()
+    for r in group:
+        chat = r["dc_chat_id"]
+        if chat not in modes:
+            modes[chat] = database.get_chat_alert_mode(chat)
+        if modes[chat] != "quorum":
+            continue
+        if chat not in shared:
+            shared[chat] = bool(_filter_peer_shareable_resources(dc_bot_instance, dc_accid, [{"dc_chat_id": chat}]))
+        if shared[chat]:
+            result.add(r["id"])
+    return result
+
+
+async def _quorum_resource_ids(group: list[dict]) -> set:
+    return await asyncio.to_thread(_quorum_resource_ids_sync, group)
 
 
 async def collect_peer_votes(rep: dict, local_up: bool, fresh: bool = False, *,
@@ -5736,6 +5908,10 @@ async def _send_stale_message(dc_chat_id: int, text: str, what: str):
         logger.error(f"Failed to send {what} message to chat {dc_chat_id}: {ex}")
 
 
+STALE_CHECK_INTERVAL = 3600.0
+_stale_checked_at = {}  # resource id -> `now` of its last stale-downtime evaluation
+
+
 def _is_stale_for(res_id: int, days: int, now: int) -> bool:
     uptime = database.get_resource_uptime_window(res_id, days * 86400, now)
     return uptime is not None and uptime < STALE_MAX_UPTIME_PCT
@@ -5744,6 +5920,13 @@ def _is_stale_for(res_id: int, days: int, now: int) -> bool:
 async def check_stale_downtime_notifications(resource, now: int):
     """Stale downtime handling for a resource that is down: 7d notice, 14d warning, 30d auto-cleanup.
     "Down for N days" = uptime under STALE_MAX_UPTIME_PCT over the last N days."""
+    # The thresholds are days: once an hour per monitor is plenty (this runs after every failed check)
+    if now - _stale_checked_at.get(resource["id"], float("-inf")) < STALE_CHECK_INTERVAL:
+        return
+    if len(_stale_checked_at) >= 5000:
+        for rid in [k for k, at in _stale_checked_at.items() if now - at >= STALE_CHECK_INTERVAL]:
+            del _stale_checked_at[rid]
+    _stale_checked_at[resource["id"]] = now
     res = await asyncio.to_thread(database.get_resource_by_id, resource["id"])
     if not res or res["status"] != "down":
         return
@@ -6023,6 +6206,8 @@ async def monitoring_scheduler_loop():
     cleanup_retry_at = None
     _last_chat_audit = 0
     _last_peer_chat_trim = 0
+    _last_user_chat_trim = 0
+    probe_host_starts = {}
     _last_transport_flush = 0
     _last_summary = int(time.time())
     telemetry_task = None
@@ -6124,7 +6309,7 @@ async def monitoring_scheduler_loop():
                             continue
                         last_checked = max(pt.get("last_checked") or 0, _check_finished_at.get(pt_key, 0))
                         pt_interval = effective_check_interval(60, pt.get("last_status"), pt.get("down_since"), now)
-                        if now - last_checked >= pt_interval:
+                        if now - last_checked >= pt_interval and probe_host_allowed(probe_host_starts, pt_url, now):
                             running_resource_ids.add(pt_key)
                             probe_rep = {
                                 "id": pt_key,
@@ -6202,7 +6387,9 @@ async def monitoring_scheduler_loop():
                 if now - _last_peer_chat_trim >= PEER_CHAT_TRIM_INTERVAL and dc_bot_instance and dc_accid is not None:
                     _last_peer_chat_trim = now
                     asyncio.create_task(asyncio.to_thread(trim_peer_chats, dc_bot_instance, dc_accid))
-                    asyncio.create_task(asyncio.to_thread(trim_user_chats, dc_bot_instance, dc_accid))
+                    if now - _last_user_chat_trim >= USER_CHAT_TRIM_INTERVAL:
+                        _last_user_chat_trim = now
+                        asyncio.create_task(asyncio.to_thread(trim_user_chats, dc_bot_instance, dc_accid))
                     asyncio.create_task(asyncio.to_thread(trim_hidden_status_updates, dc_bot_instance, dc_accid))
                     asyncio.create_task(asyncio.to_thread(retire_old_status_apps, dc_bot_instance, dc_accid))
 
@@ -6238,6 +6425,9 @@ async def monitoring_scheduler_loop():
                 if now - _last_transport_flush >= 10:
                     _last_transport_flush = now
                     await run_db(database.flush_transport_stats)
+                    batch = take_dirty_ping_baselines()  # on the loop, the only writer of the dictionaries
+                    if batch:
+                        await run_db(store_ping_baselines, batch)
 
             except Exception as e:
                 logger.error(f"Error in monitoring scheduler loop: {e}")
@@ -6290,6 +6480,7 @@ def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, upt
         now_ts = int(time.time())
         if uptimes_map is None and resources:
             uptimes_map = database.get_resources_uptime_30d([r["id"] for r in resources])
+        remote_by_url = database.get_peer_measurements_for_urls([r["url"] for r in resources], remote_only=True)  # one read
         for r in resources:
             r_uptime = (uptimes_map or {}).get(r["id"]) if uptimes_map else database.get_resource_uptime_30d(r["id"])
             m_until = r.get("maintenance_until") or 0
@@ -6329,7 +6520,7 @@ def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, upt
                 badges_html += f' <span class="monitor-type" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border-color: rgba(245, 158, 11, 0.3);">⏸️ Maintenance ({m_left_str} left)</span>'
 
             probe_badges_html = ""
-            remote_measurements = database.get_peer_measurements_for_url(r["url"], remote_only=True)
+            remote_measurements = remote_by_url.get(r["url"], [])
             if remote_measurements:
                 local_node = database.get_local_node_name()
                 local_lat = f"{r['last_latency_ms']}ms" if r.get("last_latency_ms") is not None else ("UP" if r["status"] == "up" else "DOWN")
@@ -6393,8 +6584,8 @@ def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, upt
                 <div class="monitor-info">
                     <span class="indicator {indicator_class}"></span>
                     <div class="monitor-meta">
-                        <span class="monitor-name">{html.escape(r["name"] or r["url"])}</span>
-                        <span class="monitor-url">{html.escape(r["url"])}</span>
+                        <span class="monitor-name">{html.escape(redact_url(r["name"] or r["url"]))}</span>
+                        <span class="monitor-url">{html.escape(redact_url(r["url"]))}</span>
                         <div style="display: flex; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.25rem;">{badges_html}</div>
                         {probe_badges_html}{_votes_html(r) if status_lbl in ("DEGRADED", "DOWN") else ""}
                     </div>
@@ -7614,7 +7805,7 @@ def build_status_state(chat_id: int, *, chat_name: str | None = None) -> dict:
         if status in counts:
             counts[status] += 1
         monitors.append({
-            "id": r["id"], "name": r.get("name") or r["url"], "type": r["type"], "url": r["url"],
+            "id": r["id"], "name": redact_url(r.get("name") or r["url"]), "type": r["type"], "url": redact_url(r["url"]),
             "status": status, "since": (r.get("degraded_since") if status == "partial" else r.get("last_changed")) or None,
             "uptime30": float(uptimes.get(r["id"], 100.0)),
             "nodes": [{key: v.get(key) for key in ("node", "status", "latency_ms", "error")}
@@ -8035,7 +8226,51 @@ def queue_status_app(chat_id, bot, accid, known_msg_id=None):
                             key=("status-app", chat_id), label="status app", kind=None)
 
 
+STATUS_CHAT_INFO_TTL = 600  # name and member count of a status chat change rarely: asked of the core every 10-20 min
+_status_chat_info = {}      # chat id -> (bot, fetched at, name, member count)
+_status_push_sig = {}       # chat id -> inputs of the last audit that found nothing to send
+_STATUS_PUSH_KEYS = ("app_version", "posted_at", "reposted_at", "update_count", "pin_pending", "chat_name",
+                     "dirty", "clean", "attempt_revision", "full_state_hash", "updates")
+
+
+def _status_info_offset(chat_id) -> int:
+    """Extra seconds a chat's name cache lives: scattered over the TTL (chat ids are consecutive, so the
+    id is hashed first), so the refreshes of 200 chats spread over 10 minutes instead of one pass."""
+    return (chat_id * 2654435761 % 2 ** 32) % STATUS_CHAT_INFO_TTL
+
+
+def _status_chat_info_fresh(bot, chat_id, now) -> bool:
+    cached = _status_chat_info.get(chat_id)
+    return bool(cached and cached[0] is bot and now - cached[1] < STATUS_CHAT_INFO_TTL + _status_info_offset(chat_id))
+
+
+def _status_chat_name_and_members(bot, accid, chat_id, now):
+    """(name, member count) from the core, cached for STATUS_CHAT_INFO_TTL plus up to the same
+    again per chat (chat id modulo the TTL), so 200 chats do not all expire in the same pass. Blocking: call through run_rpc."""
+    if _status_chat_info_fresh(bot, chat_id, now):
+        return _status_chat_info[chat_id][2:4]
+    chat = bot.rpc.get_basic_chat_info(accid, chat_id)
+    name = str(chat.get("name") if isinstance(chat, dict) else chat.name)
+    members = _status_member_count(bot, accid, chat_id)
+    _status_chat_info[chat_id] = (bot, now, name, members)
+    return name, members
+
+
+def _status_rows_signature(rows, now) -> str:
+    """What of a chat's monitors can change the app's significant state (see status_state_hash):
+    status, alert state, times, pause state and each node's vote status - but not latencies."""
+    parts = []
+    for r in rows:
+        nodes = [(v.get("node"), v.get("status")) for v in _votes_from_json(r.get("last_votes")) if isinstance(v, dict)]
+        parts.append((r["id"], r["name"], r["url"], r["type"], r["status"], r["alert_state"], r["last_changed"],
+                      r["degraded_since"], r["maintenance_until"], (r["maintenance_until"] or 0) > now, nodes))
+    return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
+
+
 async def push_status_apps():
+    """The 30 s audit of the status apps. Reads for all chats come from three queries and one RPC call;
+    a chat whose inputs are unchanged since the last audit that found nothing to send is skipped without
+    a query or an RPC call. Name and member count come from a 10-minute cache."""
     if not dc_bot_instance or dc_accid is None:
         return
     try:
@@ -8043,47 +8278,83 @@ async def push_status_apps():
     except Exception as exc:
         logger.warning("Cannot list status apps: %s", exc)
         return
+    if not chats:
+        _status_push_sig.clear()
+        return
+    try:
+        keys = [f"webxdc_{key}:{chat_id}" for chat_id in chats for key in _STATUS_PUSH_KEYS]
+        keys += [f"report_live:{chat_id}" for chat_id in chats]
+        all_saved, all_settings, all_rows = await run_db(database.get_status_push_inputs, chats, keys)
+        msg_ids = [s["webxdc_msg_id"] for s in all_saved.values() if s["webxdc_msg_id"]]
+        # One existence probe for every app; each chat used to ask on its own
+        existing = set(await run_rpc(dc_bot_instance.rpc.get_existing_msg_ids, dc_accid, msg_ids)) if msg_ids else set()
+    except Exception as exc:
+        logger.warning("Cannot read status apps: %s", exc)
+        return
+    for stale in set(_status_push_sig) - set(chats):
+        del _status_push_sig[stale]
+    per_chat = {chat_id: {} for chat_id in chats}
+    for key, value in all_settings.items():  # "webxdc_dirty:123" -> chat 123, grouped once
+        per_chat[int(key.rpartition(":")[2])][key] = value
     for chat_id in chats:
         try:
             now = int(time.time())
-            saved = await run_db(database.get_chat_webxdc, chat_id)
+            saved = all_saved[chat_id]
             msg_id = saved["webxdc_msg_id"]
-            # Reads use the existing RPC executor; only actual mails need outbox tokens.
-            exists = msg_id and msg_id in await run_rpc(dc_bot_instance.rpc.get_existing_msg_ids, dc_accid, [msg_id])
-            keys = ("app_version", "posted_at", "reposted_at", "update_count", "pin_pending")
-            settings = await run_db(database.get_configs, (f"webxdc_{key}:{chat_id}" for key in keys))
+            settings = per_chat[chat_id]
+            exists = bool(msg_id) and msg_id in existing
             version = settings.get(f"webxdc_app_version:{chat_id}")
-            if (not exists or not _status_app_version_ok(version)
-                    or await run_db(status_app_rotation_due, chat_id, now, settings=settings)):
+            if f"webxdc_posted_at:{chat_id}" in settings:
+                rotation_due = status_app_rotation_due(chat_id, now, settings=settings)  # memory only
+            else:
+                rotation_due = await run_db(status_app_rotation_due, chat_id, now, settings=settings)
+            if not exists or not _status_app_version_ok(version) or rotation_due:
                 last_post = settings.get(f"webxdc_reposted_at:{chat_id}")
                 if last_post is not None and now - int(last_post) < 3600:
                     continue
             elif not settings.get(f"webxdc_pin_pending:{chat_id}"):
-                chat = await run_rpc(dc_bot_instance.rpc.get_basic_chat_info, dc_accid, chat_id)
-                name = str(chat.get("name") if isinstance(chat, dict) else chat.name)
-                if name != await run_db(database.get_config, f"webxdc_chat_name:{chat_id}"):
+                dirty, clean, attempted = (settings.get(f"webxdc_{k}:{chat_id}") for k in ("dirty", "clean", "attempt_revision"))
+                signature = (database.DB_PATH, msg_id, saved["webxdc_state_hash"], saved["webxdc_last_sent_at"],
+                             saved["status_line_hash"], saved["status_line_msg_id"], dirty, clean, attempted,
+                             settings.get(f"webxdc_update_count:{chat_id}"), settings.get(f"webxdc_full_state_hash:{chat_id}"),
+                             _status_rows_signature(all_rows[chat_id], now))
+                known = _status_push_sig.get(chat_id)
+                # Unchanged inputs are re-evaluated every 30-40 min (STATUS_REFRESH_SECONDS plus a per-chat offset, so chats evaluated
+                # in the same pass do not all come due in the same pass again), whenever the app was last sent
+                refresh_at = (saved["webxdc_last_sent_at"] or 0) + STATUS_REFRESH_SECONDS
+                unchanged = (known and known[0] == signature
+                             and now - known[1] < STATUS_REFRESH_SECONDS + _status_info_offset(chat_id)  # 30-40 min, scattered
+                             and not known[1] < refresh_at <= now)  # the full-state refresh became due after that evaluation
+                if unchanged and _status_chat_info_fresh(dc_bot_instance, chat_id, now):
+                    continue  # nothing changed since the evaluation that found nothing to send
+                stored_name = settings.get(f"webxdc_chat_name:{chat_id}")
+                name, members = await run_rpc(_status_chat_name_and_members, dc_bot_instance, dc_accid, chat_id, now)
+                if name != stored_name:
                     await run_db(database.set_config, f"webxdc_chat_name:{chat_id}", name)
-                members = await run_rpc(_status_member_count, dc_bot_instance, dc_accid, chat_id)
-                urgent = await run_db(status_app_urgent, chat_id)
-                if (saved["webxdc_last_sent_at"] is not None
-                        and now - saved["webxdc_last_sent_at"] < await run_db(status_mail_interval, chat_id, members)
+                elif unchanged:
+                    continue  # only the name cache had expired: same name, same inputs, no state to build
+                urgent = dirty != clean and dirty != attempted
+                realtime = (chat_id in STATUS_REALTIME_CHATS or settings.get(f"report_live:{chat_id}") == "on") and \
+                    _status_realtime_msg_active(msg_id)
+                interval = REALTIME_EMAIL_INTERVAL if realtime else (300 if members >= LARGE_STATUS_CHAT_MIN_MEMBERS else 60)
+                if (saved["webxdc_last_sent_at"] is not None and now - saved["webxdc_last_sent_at"] < interval
                         and not urgent):
                     continue
                 state = await run_db(build_status_state, chat_id, chat_name=name)
-                keys = ("update_count", "full_state_hash", "updates")
-                settings = await run_db(database.get_configs, (f"webxdc_{key}:{chat_id}" for key in keys))
                 first_state = status_app_first_state(chat_id, saved, settings=settings)
                 if (status_state_hash(state) == saved["webxdc_state_hash"]
                         and not first_state
                         and not status_app_refresh_due(chat_id, saved, state, now, settings=settings)
                         and saved["status_line_msg_id"] and saved["status_line_hash"] == _status_line_hash(status_line_text(state))):
+                    _status_push_sig[chat_id] = (signature, now)
                     continue
                 updates = json.loads(settings.get(f"webxdc_updates:{chat_id}") or "[]")
                 attempts = sum(now - ts < 3600 for ts in updates)
-                cap = await run_db(status_mail_cap, chat_id, members, urgent)
+                cap = status_mail_cap_for(realtime, members, urgent)
                 if attempts >= cap and not first_state:
                     await run_db(_status_app_capped, chat_id, attempts, now)
                     continue
+            _status_push_sig.pop(chat_id, None)
             queue_status_app(chat_id, dc_bot_instance, dc_accid)
         except Exception as exc:
             logger.warning("Cannot queue status app in chat %s: %s", chat_id, exc)
@@ -8116,7 +8387,11 @@ def realtime_chat(chat_id) -> bool:
 def _status_realtime_active(chat_id) -> bool:
     if not realtime_chat(chat_id):
         return False
-    msg_id = database.get_chat_webxdc(chat_id)["webxdc_msg_id"]
+    return _status_realtime_msg_active(database.get_chat_webxdc(chat_id)["webxdc_msg_id"])
+
+
+def _status_realtime_msg_active(msg_id) -> bool:
+    """Someone has the app instance msg_id open with live updates (memory only)."""
     with _realtime_lock:
         entry = _realtime_channels.get(msg_id)
         return bool(entry and entry.get("received") and time.time() - entry["last_seen"] < REALTIME_IDLE_LEAVE)
@@ -8129,10 +8404,14 @@ def status_mail_interval(chat_id, member_count=0) -> int:
     return 300 if member_count >= LARGE_STATUS_CHAT_MIN_MEMBERS else 60
 
 
-def status_mail_cap(chat_id, member_count=0, urgent=False):
-    if not urgent and member_count >= LARGE_STATUS_CHAT_MIN_MEMBERS and not _status_realtime_active(chat_id):
+def status_mail_cap_for(realtime_active, member_count=0, urgent=False):
+    if not urgent and member_count >= LARGE_STATUS_CHAT_MIN_MEMBERS and not realtime_active:
         return 12
     return 30
+
+
+def status_mail_cap(chat_id, member_count=0, urgent=False):
+    return status_mail_cap_for(_status_realtime_active(chat_id), member_count, urgent)
 
 
 def _status_member_count(bot, accid, chat_id):
@@ -9358,7 +9637,7 @@ def _get_help_chat_id(bot, accid, msg):
 @command_budget
 def help_command(bot, accid, event):
     msg = event.msg
-    is_actually_admin = _is_dc_admin(bot, accid, msg.from_id)
+    is_actually_admin = _is_dc_admin(bot, accid, msg.from_id, msg=msg)
     admin_email, admin_fp = database.get_effective_admin()
     
     help_text = (
@@ -9470,7 +9749,7 @@ def initadmin_command(bot, accid, event):
 @command_budget
 def url_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
         
@@ -9582,7 +9861,7 @@ PING_COOLDOWN_SECONDS = 15
 def ping_command(bot, accid, event):
     msg = event.msg
     now = time.time()
-    is_admin_user = _is_dc_admin(bot, accid, msg.from_id)
+    is_admin_user = _is_dc_admin(bot, accid, msg.from_id, msg=msg)
     if not is_admin_user:
         last_ping = _chat_ping_anti_spam.get(msg.chat_id, 0.0)
         if now - last_ping < PING_COOLDOWN_SECONDS:
@@ -9853,9 +10132,12 @@ def add_command(bot, accid, event):
         ))
         return
         
+    sender, is_admin = _monitor_sender(bot, accid, msg)
+
     def finish_add(name):
         try:
-            res_id = database.add_resource(msg.chat_id, url, name, check_type, expected_keyword=expected_keyword)
+            res_id = database.add_resource(msg.chat_id, url, name, check_type, expected_keyword=expected_keyword,
+                                           added_by=sender, limits=not is_admin)
         except ValueError as exc:
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ {exc}"))
             return
@@ -10588,7 +10870,7 @@ def sync_command(bot, accid, event):
         return
 
     # Check rate limit (1 minute per chat for non-admins)
-    is_admin = _is_dc_admin(bot, accid, msg.from_id)
+    is_admin = _is_dc_admin(bot, accid, msg.from_id, msg=msg)
     if not is_admin:
         now = time.time()
         last_sync = last_sync_times.get(msg.chat_id, 0.0)
@@ -10629,7 +10911,7 @@ def sync_command(bot, accid, event):
 @command_budget
 def accounts_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     accids = bot.rpc.get_all_account_ids()
@@ -10647,7 +10929,7 @@ def accounts_command(bot, accid, event):
 @command_budget
 def rmaccount_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     payload = event.payload.strip()
@@ -10669,7 +10951,7 @@ def rmaccount_command(bot, accid, event):
 @command_budget
 def transports_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
 
@@ -10687,7 +10969,7 @@ def transports_command(bot, accid, event):
 @command_budget
 def addtransport_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
 
@@ -10730,7 +11012,7 @@ def addtransport_command(bot, accid, event):
 @command_budget
 def rmtransport_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
 
@@ -10767,7 +11049,7 @@ RELAY_SELECTION_NOTE = (
 def setprimary_command(bot, accid, event):
     """Deprecated: the core no longer uses configured_addr to pick the SMTP relay."""
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /setprimary."))
         return
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ /setprimary is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
@@ -10777,7 +11059,7 @@ def setprimary_command(bot, accid, event):
 def resilient_command(bot, accid, event):
     """Deprecated: relay failover is handled by the core."""
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Only the bot administrator can use /resilient."))
         return
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"⚠️ /resilient is deprecated and disabled. {RELAY_SELECTION_NOTE}"))
@@ -10807,7 +11089,7 @@ def _node_display_name() -> str:
 @command_budget
 def nodename_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     payload = (event.payload or "").strip()
@@ -11439,7 +11721,7 @@ def _reply_with_stats(bot, accid, chat_id):
 @command_budget
 def stats_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     if async_event_loop and async_event_loop.is_running():
@@ -11453,7 +11735,7 @@ def stats_command(bot, accid, event):
 @command_budget
 def rmcore_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         reply = "❌ This command is only for the administrator."
     elif not (chat := bot.rpc.get_basic_chat_info(accid, msg.chat_id)) or not is_single_chat(chat):
         reply = "Use this command in a private chat with the bot."
@@ -11475,7 +11757,7 @@ def rmcore_command(bot, accid, event):
 @command_budget
 def peers_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     peers = database.get_all_peers()
@@ -11560,7 +11842,7 @@ def _note_peer_rt_setting_change(peer, was_enabled, enabled):
 @command_budget
 def peerrt_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
 
@@ -11604,7 +11886,7 @@ def peerrt_command(bot, accid, event):
 @command_budget
 def hiddentrim_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     value = (event.payload or "").strip().lower()
@@ -11623,7 +11905,7 @@ def hiddentrim_command(bot, accid, event):
 @command_budget
 def appdelta_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     value = (event.payload or "").strip().lower()
@@ -11641,7 +11923,7 @@ def appdelta_command(bot, accid, event):
 @command_budget
 def appretire_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     value = (event.payload or "").strip().lower()
@@ -11680,7 +11962,7 @@ def appretire_command(bot, accid, event):
 @command_budget
 def invitepeer_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     try:
@@ -11755,7 +12037,7 @@ def send_peer_hello_when_ready(bot, accid, chat_id: int, hello_text: str | dict,
 @command_budget
 def addpeer_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     payload = (event.payload or "").strip()
@@ -11881,7 +12163,7 @@ def addpeer_command(bot, accid, event):
 @command_budget
 def peershare_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     payload = (event.payload or "").strip().lower()
@@ -11907,7 +12189,7 @@ def peershare_command(bot, accid, event):
 @command_budget
 def rmpeer_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     ident = (event.payload or "").strip().lower()
@@ -11942,7 +12224,7 @@ def rmpeer_command(bot, accid, event):
 @command_budget
 def probeignore_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     url = (event.payload or "").strip()
@@ -11979,7 +12261,7 @@ def probeignore_command(bot, accid, event):
 @command_budget
 def probeunignore_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     url = (event.payload or "").strip()
@@ -12009,7 +12291,7 @@ def probeunignore_command(bot, accid, event):
 @command_budget
 def nodeignore_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     payload = (event.payload or "").strip()
@@ -12066,7 +12348,7 @@ def nodeignore_command(bot, accid, event):
 @command_budget
 def nodeunignore_command(bot, accid, event):
     msg = event.msg
-    if not _is_dc_admin(bot, accid, msg.from_id):
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     payload = (event.payload or "").strip()
@@ -12126,8 +12408,10 @@ def start_watchdog(bot, wd=None):
     watchdog.register_usr1_dump()
     if wd.stall_seconds <= 0:
         return False
-    for name in ("scheduler", "audit", "rpc"):
+    for name in ("scheduler", "audit", "rpc", "outbox"):
         wd.register(name)
+    # Ages only while the outbox thread is stuck inside a send: it beats before each job and every 30 s idle
+    dc_outbox.on_alive = lambda: wd.beat("outbox")
     threading.Thread(target=watchdog.rpc_probe_loop, args=(wd, bot.rpc.get_all_account_ids),
                      name="uptime_rpc_probe", daemon=True).start()
     wd.start()
@@ -12300,7 +12584,7 @@ def handle_peer_check_req(bot, accid, peer, chat_id, data, via="mail", *, stamp=
             "family": family,
         }
         async def _do_cross_check_reply():
-            current = _note_peer_check_activity(peer, req_data, via, stamp)
+            current = await run_db(_note_peer_check_activity, peer, req_data, via, stamp)
             if not await _prewarm_target_dns(target_url, check_type) or not is_safe_target_url(target_url, check_type, resolve_dns=False):
                 return
             if await asyncio.to_thread(database.is_probe_target_ignored, target_url):
@@ -12321,7 +12605,7 @@ def handle_peer_check_req(bot, accid, peer, chat_id, data, via="mail", *, stamp=
                 "latency_ms": latency_ms,
                 "error_msg": error_msg,
                 "node_name": database.get_local_node_name(),
-                "caps": _own_peer_caps(database.get_peer_by_chat_id(chat_id) or current),
+                "caps": await run_db(_caps_for_chat, chat_id, current),
             }
             destination = _PeerDestination(bot, accid, chat_id, fingerprint=peer.get("fingerprint"), via=via)
             await asyncio.to_thread(_send_peer_check_answer, destination, "CHECK_RESP", resp_payload)
@@ -12344,7 +12628,7 @@ def handle_peer_check_batch_req(bot, accid, peer, chat_id, data, via="mail", *, 
     raw_targets = req_data.get("targets")
     workers = min(PEER_BATCH_WORKERS_MAX, max(1, len(raw_targets))) if isinstance(raw_targets, list) else 1
     async def answer():
-        _note_peer_check_activity(peer, req_data, via, stamp)
+        await run_db(_note_peer_check_activity, peer, req_data, via, stamp)
         targets = await run_db(_parse_batch_targets, req_data.get("targets"))
         if targets:
             # Admission may have granted fewer slots than asked for
@@ -12558,8 +12842,10 @@ def _apply_peer_metrics(peer, data, via, *, stamp=None):
         if monotonic() >= deadline:
             break
         if (isinstance(metric, dict) and _valid_peer_fields(metric)
+                # Format and literal addresses only, no DNS per metric: the probe resolves and validates the
+                # name at connect time, and a slow resolver must not drop the rest of the message
                 and is_safe_target_url(str(metric.get("url", "")), str(metric.get("type", "http")),
-                                       dns_deadline=deadline)):
+                                       resolve_dns=False)):
             now = int(time.time())
             safe_metrics.append(dict(metric, received_at=now,
                                      last_checked=database._clamp_measurement_time(metric.get("last_checked"), now)))
@@ -12580,6 +12866,79 @@ def _apply_peer_metrics(peer, data, via, *, stamp=None):
                 _peer_metrics_timestamps.popitem(last=False)
         _scheduler_cache["probe_targets"] = None
         note_peer_reported_down(peer_node, safe_metrics)
+
+
+@command_budget
+def _handle_sync_data(bot, accid, event):
+    """Monitors sent by another bot with /sync. Same per-sender command budget as a command."""
+    msg = event.msg
+    text = (msg.text or "").strip()
+    sender, is_admin = _monitor_sender(bot, accid, msg)
+    try:
+        start_idx = text.find("[UPTIME_BOT_SYNC_DATA]") + len("[UPTIME_BOT_SYNC_DATA]")
+        end_idx = text.find("[/UPTIME_BOT_SYNC_DATA]")
+        if end_idx - start_idx > SYNC_MAX_BYTES:
+            logger.warning("[SYNC RECEIVE] Payload exceeds 64 KB. Ignoring.")
+            return
+        json_str = text[start_idx:end_idx].strip()
+        if len(json_str.encode("utf-8")) > SYNC_MAX_BYTES:
+            logger.warning("[SYNC RECEIVE] Payload exceeds 64 KB. Ignoring.")
+            return
+        sync_list = json.loads(json_str)
+
+        if not isinstance(sync_list, list):
+            logger.warning("[SYNC RECEIVE] Payload is not a list. Ignoring.")
+            return
+
+        # Limit the sync payload to a maximum of 50 items to avoid DB spam
+        logger.info("[SYNC RECEIVE] Received %s item(s); processing at most 50", len(sync_list))
+        sync_list = sync_list[:50]
+
+        added_count = 0
+        added_resources = []
+        refused = set()
+        for item in sync_list:
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
+            name = item.get("name")
+            check_type = item.get("type")
+
+            try:
+                interval = int(item.get("interval", 60))
+            except (TypeError, ValueError):
+                interval = 60
+
+            # Security: Force interval to be at least 60 seconds
+            interval = max(60, interval)
+
+            if url and check_type in ("http", "ping", "tcp", "smtp"):
+                # Security: validate URL format and expected type
+                try:
+                    keyword = item.get("expected_keyword")
+                    database.validate_monitor_fields(url, name, keyword)
+                    expected_type, validated_url = parse_target(url)
+                    if expected_type == check_type and not is_safe_target_url(validated_url, check_type, resolve_dns=False):
+                        refused.add("Cannot check internal, local, or private network targets.")
+                    elif expected_type == check_type:
+                        res_id = database.add_resource(msg.chat_id, validated_url, name or validated_url[:database.MAX_NAME_LENGTH], check_type, interval, expected_keyword=keyword, added_by=sender, limits=not is_admin)
+                        if res_id is not None:
+                            added_count += 1
+                            logger.info("[SYNC RECEIVE] Added resource id=%s", res_id)
+                            added_resources.append(f"• `{validated_url}` ({name or validated_url}) [{check_type.upper()}]")
+                except ValueError as exc:
+                    refused.add(str(exc))
+                    continue
+
+        if refused:
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Sync refused additions: " + " ".join(sorted(refused))))
+        if added_count > 0:
+            reply = f"📥 **Sync Complete!**\nAdded {added_count} new resource(s) from the other bot:\n" + "\n".join(added_resources)
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
+        else:
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="📥 **Sync Complete!**\nNo new resources to add (already up-to-date)."))
+    except Exception as e:
+        logger.error("Error processing sync data (%s)", type(e).__name__)
 
 
 @dc_cli.on(events.NewMessage(is_bot=None))
@@ -12613,69 +12972,7 @@ def on_new_message(bot, accid, event):
         return
 
     if "[UPTIME_BOT_SYNC_DATA]" in text and "[/UPTIME_BOT_SYNC_DATA]" in text:
-        try:
-            start_idx = text.find("[UPTIME_BOT_SYNC_DATA]") + len("[UPTIME_BOT_SYNC_DATA]")
-            end_idx = text.find("[/UPTIME_BOT_SYNC_DATA]")
-            if end_idx - start_idx > SYNC_MAX_BYTES:
-                logger.warning("[SYNC RECEIVE] Payload exceeds 64 KB. Ignoring.")
-                return
-            json_str = text[start_idx:end_idx].strip()
-            if len(json_str.encode("utf-8")) > SYNC_MAX_BYTES:
-                logger.warning("[SYNC RECEIVE] Payload exceeds 64 KB. Ignoring.")
-                return
-            sync_list = json.loads(json_str)
-            
-            if not isinstance(sync_list, list):
-                logger.warning("[SYNC RECEIVE] Payload is not a list. Ignoring.")
-                return
-            
-            # Limit the sync payload to a maximum of 50 items to avoid DB spam
-            logger.info("[SYNC RECEIVE] Received %s item(s); processing at most 50", len(sync_list))
-            sync_list = sync_list[:50]
-            
-            added_count = 0
-            added_resources = []
-            refused = set()
-            for item in sync_list:
-                if not isinstance(item, dict):
-                    continue
-                url = item.get("url")
-                name = item.get("name")
-                check_type = item.get("type")
-                
-                try:
-                    interval = int(item.get("interval", 60))
-                except (TypeError, ValueError):
-                    interval = 60
-                
-                # Security: Force interval to be at least 60 seconds
-                interval = max(60, interval)
-                
-                if url and check_type in ("http", "ping", "tcp", "smtp"):
-                    # Security: validate URL format and expected type
-                    try:
-                        keyword = item.get("expected_keyword")
-                        database.validate_monitor_fields(url, name, keyword)
-                        expected_type, validated_url = parse_target(url)
-                        if expected_type == check_type:
-                            res_id = database.add_resource(msg.chat_id, validated_url, name or validated_url[:database.MAX_NAME_LENGTH], check_type, interval, expected_keyword=keyword)
-                            if res_id is not None:
-                                added_count += 1
-                                logger.info("[SYNC RECEIVE] Added resource id=%s", res_id)
-                                added_resources.append(f"• `{validated_url}` ({name or validated_url}) [{check_type.upper()}]")
-                    except ValueError as exc:
-                        refused.add(str(exc))
-                        continue
-            
-            if refused:
-                _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Sync refused additions: " + " ".join(sorted(refused))))
-            if added_count > 0:
-                reply = f"📥 **Sync Complete!**\nAdded {added_count} new resource(s) from the other bot:\n" + "\n".join(added_resources)
-                _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
-            else:
-                _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="📥 **Sync Complete!**\nNo new resources to add (already up-to-date)."))
-        except Exception as e:
-            logger.error("Error processing sync data (%s)", type(e).__name__)
+        _handle_sync_data(bot, accid, event)
         return
 
     # Determine if chat is 1:1 private (Single) or group
@@ -12691,6 +12988,9 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_HELLO]") + len("[UPTIME_PEER_HELLO]")
             end_idx = text.find("[/UPTIME_PEER_HELLO]")
+            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+                logger.warning("Peer HELLO payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
+                return
             hello_data = json.loads(text[start_idx:end_idx].strip())
             if not isinstance(hello_data, dict):
                 return
@@ -12717,7 +13017,9 @@ def on_new_message(bot, accid, event):
                         f"Linked using a `/invitepeer` token. Remove it with `/rmpeer {sender_addr}`."
                     ), async_event_loop)
             else:
-                database.add_or_update_peer(peer["email"], chat_id=msg.chat_id, last_seen=int(time.time()))
+                # An unencrypted HELLO matched by address alone must not move the peer's chat
+                moved = {"chat_id": msg.chat_id} if getattr(msg, "show_padlock", False) else {}
+                database.add_or_update_peer(peer["email"], last_seen=int(time.time()), **moved)
             _record_peer_activity(peer["email"] if peer else sender_addr)
 
             ack_payload = {
@@ -12739,6 +13041,9 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_HELLO_ACK]") + len("[UPTIME_PEER_HELLO_ACK]")
             end_idx = text.find("[/UPTIME_PEER_HELLO_ACK]")
+            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+                logger.warning("Peer HELLO_ACK payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
+                return
             ack_data = json.loads(text[start_idx:end_idx].strip())
             if not isinstance(ack_data, dict):
                 return
@@ -12746,7 +13051,9 @@ def on_new_message(bot, accid, event):
             if not peer or not is_private_chat:
                 logger.warning(f"Ignoring peer HELLO_ACK from unknown sender {sender_addr or msg.from_id}")
                 return
-            database.add_or_update_peer(peer["email"], chat_id=msg.chat_id, last_seen=int(time.time()))
+            # An unencrypted ACK matched by address alone must not move the peer's chat (as for HELLO)
+            moved = {"chat_id": msg.chat_id} if getattr(msg, "show_padlock", False) else {}
+            database.add_or_update_peer(peer["email"], last_seen=int(time.time()), **moved)
             _record_peer_activity(peer["email"])
             _note_peer_announcement(peer, ack_data,
                                     allow_caps=_is_trusted_peer_msg(msg, peer, is_private_chat), stamp=stamp)
@@ -12759,6 +13066,9 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_CHECK_REQ]") + len("[UPTIME_PEER_CHECK_REQ]")
             end_idx = text.find("[/UPTIME_PEER_CHECK_REQ]")
+            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+                logger.warning("Peer CHECK_REQ payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
+                return
             req_data = json.loads(text[start_idx:end_idx].strip())
             req_data.get("req_id")  # Preserve the pre-verification error for non-object JSON.
 
@@ -12777,11 +13087,14 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_CHECK_BATCH_REQ]") + len("[UPTIME_PEER_CHECK_BATCH_REQ]")
             end_idx = text.find("[/UPTIME_PEER_CHECK_BATCH_REQ]")
-            req_data = json.loads(text[start_idx:end_idx].strip())
+            if end_idx - start_idx > PEER_BATCH_MAX_BYTES:
+                logger.warning("Peer CHECK_BATCH_REQ payload exceeds %d bytes; ignoring", PEER_BATCH_MAX_BYTES)
+                return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping batch check request from untrusted sender {sender_addr or msg.from_id} in chat {msg.chat_id}")
                 return
+            req_data = json.loads(text[start_idx:end_idx].strip())  # only after the sender is verified
             handle_peer_check_batch_req(bot, accid, peer, msg.chat_id, req_data, stamp=stamp)
         except Exception as e:
             logger.error(f"Error processing peer batch check request: {e}")
@@ -12792,11 +13105,14 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_CHECK_BATCH_RESP]") + len("[UPTIME_PEER_CHECK_BATCH_RESP]")
             end_idx = text.find("[/UPTIME_PEER_CHECK_BATCH_RESP]")
-            resp_data = json.loads(text[start_idx:end_idx].strip())
+            if end_idx - start_idx > PEER_BATCH_MAX_BYTES:
+                logger.warning("Peer CHECK_BATCH_RESP payload exceeds %d bytes; ignoring", PEER_BATCH_MAX_BYTES)
+                return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping batch check response from untrusted sender {sender_addr or msg.from_id}")
                 return
+            resp_data = json.loads(text[start_idx:end_idx].strip())  # only after the sender is verified
             handle_peer_check_batch_resp(bot, accid, peer, msg.chat_id, resp_data, sender_addr=sender_addr,
                                          arrived_at=arrived_at, stamp=stamp)
         except Exception as e:
@@ -12807,6 +13123,9 @@ def on_new_message(bot, accid, event):
         try:
             start_idx = text.find("[UPTIME_PEER_CHECK_RESP]") + len("[UPTIME_PEER_CHECK_RESP]")
             end_idx = text.find("[/UPTIME_PEER_CHECK_RESP]")
+            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+                logger.warning("Peer CHECK_RESP payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
+                return
             resp_data = json.loads(text[start_idx:end_idx].strip())
             resp_data.get("req_id")  # Preserve the pre-verification error for non-object JSON.
 

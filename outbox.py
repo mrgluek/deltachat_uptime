@@ -32,6 +32,7 @@ logger = logging.getLogger("uptime_bot")
 RATE_PER_MINUTE = 50
 BURST = 5
 MAX_PENDING = 2000
+IDLE_BEAT_SECONDS = 30.0
 
 PRIO_ALERT = 0      # new / resolved incidents, status changes, SSL, stale, DEGRADED, admin alerts
 PRIO_REPLY = 1      # command replies and reactions
@@ -76,6 +77,9 @@ class Outbox:
         self._seq = itertools.count()
         self._cond = threading.Condition()
         self._thread = None
+        # Called by the worker thread whenever it is not inside a send: before each job and at
+        # least every IDLE_BEAT_SECONDS while the queue is empty. A send that never returns stops it.
+        self.on_alive = None
         self.stats = {"sent": 0, "merged": 0, "expired": 0, "failed": 0, "dropped": 0}
 
     # ---- submitting ----------------------------------------------------------
@@ -151,10 +155,11 @@ class Outbox:
     def _next_job(self):
         """Blocks until a job may be sent now; drops expired jobs on the way. Call with the lock held."""
         while True:
+            self._alive()
             while self._heap and self._heap[0][2].done:
                 heapq.heappop(self._heap)
             if not self._heap:
-                self._cond.wait()
+                self._cond.wait(IDLE_BEAT_SECONDS)
                 continue
             job = self._heap[0][2]
             if job.expires_at is not None and self.clock() >= job.expires_at:
@@ -167,12 +172,20 @@ class Outbox:
             self._refill()
             if self._tokens < 1:
                 # Wait for the next token; a more urgent job arriving meanwhile is picked then
-                self._cond.wait((1 - self._tokens) / self.rate)
+                self._cond.wait(min(IDLE_BEAT_SECONDS, (1 - self._tokens) / self.rate))
                 continue
             heapq.heappop(self._heap)
             self._finish(job)
             self._tokens -= 1
             return job
+
+    def _alive(self):
+        callback = self.on_alive
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.debug("Outbox heartbeat failed", exc_info=True)
 
     def _finish(self, job):
         job.done = True

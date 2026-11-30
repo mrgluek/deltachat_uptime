@@ -192,6 +192,7 @@ class TestWebxdcStatus(unittest.TestCase):
             self.push()
             self.assertFalse(ob.waiting())
         self.rpc.get_basic_chat_info.return_value = {"name": "Renamed chat"}
+        bot._status_chat_info.clear()  # a rename is noticed when the 10-minute name cache expires
         with patch("bot.time.time", return_value=10060):
             self.push()
         self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 2)

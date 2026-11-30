@@ -16,6 +16,9 @@ from monitor_names import journal_monitor_labels, short_journal_text
 
 MAX_MONITORS_PER_CHAT = max(1, int(os.getenv("MAX_MONITORS_PER_CHAT", "300")))
 MAX_MONITORS_TOTAL = max(1, int(os.getenv("MAX_MONITORS_TOTAL", "3000")))
+# Amplification limits for non-admin senders (the admin is exempt; existing monitors are never removed)
+MAX_MONITORS_PER_HOST = max(1, int(os.getenv("MAX_MONITORS_PER_HOST", "10")))      # per chat
+MAX_MONITORS_PER_SENDER = max(1, int(os.getenv("MAX_MONITORS_PER_SENDER", "500")))  # across all chats
 MAX_URL_LENGTH = 2048
 MAX_NAME_LENGTH = 100
 MAX_KEYWORD_LENGTH = 200
@@ -474,6 +477,9 @@ def init_db():
             cursor.execute("ALTER TABLE resources ADD COLUMN stale_warning_at INTEGER")
         if "expected_keyword" not in columns:
             cursor.execute("ALTER TABLE resources ADD COLUMN expected_keyword TEXT")
+        if "added_by" not in columns:
+            # Address of the sender who added the monitor (per-sender limit); NULL for older rows
+            cursor.execute("ALTER TABLE resources ADD COLUMN added_by TEXT")
         if "maintenance_until" not in columns:
             cursor.execute("ALTER TABLE resources ADD COLUMN maintenance_until INTEGER DEFAULT 0")
         if "last_latency_ms" not in columns:
@@ -809,6 +815,19 @@ def init_db():
         if "down_since" not in pt_columns:
             # Start of the current local outage of a peer's target: drives the check slowdown
             cursor.execute("ALTER TABLE probe_targets ADD COLUMN down_since INTEGER")
+        # Every peer that asked this node to probe a URL (probe_targets keeps the settings of the first one)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS probe_target_requesters (
+                url TEXT NOT NULL,
+                peer TEXT NOT NULL,
+                last_seen INTEGER,
+                PRIMARY KEY (url, peer)
+            ) WITHOUT ROWID
+        ''')
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_probe_requesters_peer ON probe_target_requesters(peer, last_seen)")
+        # A 3.0.9 database has only the owner of each target: it becomes the first requester
+        cursor.execute("""INSERT OR IGNORE INTO probe_target_requesters (url, peer, last_seen)
+                          SELECT url, source_peer, last_seen FROM probe_targets WHERE source_peer IS NOT NULL""")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_probe_targets_source_seen ON probe_targets(source_peer, last_seen)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_probe_targets_seen ON probe_targets(last_seen)")
         # Before 2.25.2 a peer's smtp:// target was stored as "http" and checked as a web page, so
@@ -857,10 +876,18 @@ def init_db():
         ''')
 
 # Config functions
+# Bumped when a setting that decides who votes on a monitor changes; bot caches built from them check it
+quorum_generation = 0
+_QUORUM_SETTING_PREFIXES = ("alert_mode:", "peer_share_scope", "admin_chat_id")
+
+
 def set_config(key: str, value: str):
+    global quorum_generation
     with _write_lock:
         with _writer_transaction() as conn:
             conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", (key, value))
+        if key.startswith(_QUORUM_SETTING_PREFIXES):
+            quorum_generation += 1
         if key == "node_name":
             _invalidate_local_node_name_cache()
 
@@ -932,6 +959,20 @@ def set_admin_fingerprint(fp: str):
     set_config("admin_dc_fingerprint", _clean_admin_fingerprint(fp) or "")
 
 
+def bind_admin_fingerprint(email: str, fingerprint: str) -> bool:
+    """Stores the admin's key when only the address is known; True only for the call that bound it."""
+    fp = _clean_admin_fingerprint(fingerprint)
+    if not fp:
+        return False
+    with _writer_transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        stored_email, stored_fp = get_effective_admin(conn)
+        if stored_fp or not stored_email or stored_email != (email or "").strip().lower():
+            return False
+        conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('admin_dc_fingerprint', ?)", (fp,))
+        return True
+
+
 def claim_admin(email: str, fingerprint: str = None) -> bool:
     """Claim an unconfigured owner once, including across database connections."""
     with _writer_transaction() as conn:
@@ -995,9 +1036,25 @@ def get_chat_id_by_token(token: str) -> int:
     finally:
         conn.close()
 
+def target_host(url: str) -> str:
+    """Lower-case host of a canonical target (http(s)://, smtp://, host:port, [v6]:port or a bare host/IP)."""
+    url = (url or "").strip().lower()
+    if "://" in url:
+        return (urlparse(url).hostname or "").rstrip(".")
+    if url.startswith("["):
+        return url[1:].partition("]")[0]
+    if url.count(":") == 1:
+        return url.rpartition(":")[0].rstrip(".")
+    return url.rstrip(".")
+
+
 # Resource functions
-def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval: int = 60, expected_keyword: str = None, http_method: str = None) -> int:
+def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval: int = 60, expected_keyword: str = None, http_method: str = None, *, added_by: str = None, limits: bool = False) -> int:
+    """Adds a monitor. With `limits` (set for every sender but the admin), a chat holds at most
+    MAX_MONITORS_PER_HOST monitors of one host and one sender (`added_by`) at most MAX_MONITORS_PER_SENDER
+    monitors in all chats."""
     validate_monitor_fields(url, name, expected_keyword)
+    added_by = (added_by or "").strip().lower() or None
     with _writer_transaction() as conn:
         # Serialize count + insertion across connections as well as threads. Existing rows are untouched.
         conn.execute("BEGIN IMMEDIATE")
@@ -1009,6 +1066,13 @@ def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval
             raise MonitorLimitError(f"Monitor limit reached: {MAX_MONITORS_PER_CHAT} monitors per chat.")
         if cursor.execute("SELECT COUNT(*) FROM resources").fetchone()[0] >= MAX_MONITORS_TOTAL:
             raise MonitorLimitError(f"Monitor limit reached: {MAX_MONITORS_TOTAL} monitors in total.")
+        if limits:
+            host = target_host(url)
+            if host and sum(1 for (u,) in cursor.execute("SELECT url FROM resources WHERE dc_chat_id = ?", (dc_chat_id,))
+                            if target_host(u) == host) >= MAX_MONITORS_PER_HOST:
+                raise MonitorLimitError(f"Monitor limit reached: {MAX_MONITORS_PER_HOST} monitors of one host per chat.")
+            if added_by and cursor.execute("SELECT COUNT(*) FROM resources WHERE added_by = ?", (added_by,)).fetchone()[0] >= MAX_MONITORS_PER_SENDER:
+                raise MonitorLimitError(f"Monitor limit reached: {MAX_MONITORS_PER_SENDER} monitors per sender.")
         try:
             if not http_method and check_type == "http":
                 # Inherit learned http_method if this URL was already known in resources or probe_targets
@@ -1023,9 +1087,9 @@ def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval
                         http_method = row_pt[0]
 
             cursor.execute('''
-                INSERT INTO resources (dc_chat_id, url, name, type, interval, status, last_changed, expected_keyword, http_method) 
-                VALUES (?, ?, ?, ?, ?, 'unknown', ?, ?, ?)
-            ''', (dc_chat_id, url, name, check_type, interval, int(time.time()), expected_keyword, http_method))
+                INSERT INTO resources (dc_chat_id, url, name, type, interval, status, last_changed, expected_keyword, http_method, added_by) 
+                VALUES (?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?)
+            ''', (dc_chat_id, url, name, check_type, interval, int(time.time()), expected_keyword, http_method, added_by))
             return cursor.lastrowid
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -2066,7 +2130,9 @@ def cleanup_old_records(retention_days: int = 90) -> dict[str, int]:
         "peer_rtt": _delete_old_rows("peer_rtt", "ts < ?", (meas_cutoff,)),
         "partial_outages": _delete_old_rows("partial_outages", "ended_at < ?", (cutoff,)),
         "chat_events": _delete_old_rows("chat_events", "ts < ?", (journal_cutoff,)),
+        "ping_baselines": _delete_old_rows("ping_baselines", "updated_at < ?", (now - 30 * 86400,)),
     }
+    _delete_old_rows("probe_target_requesters", "last_seen < ?", (meas_cutoff,), key="url, peer")  # with their targets
     _cleanup_journal_keys(journal_cutoff)
     with _writer_transaction() as conn:
         _clear_disabled_peer_rt(conn)
@@ -2107,6 +2173,8 @@ def normalize_fingerprint(fp) -> str | None:
     return cleaned if _FINGERPRINT_RE.fullmatch(cleaned) else None
 
 def add_or_update_peer(email: str, node_name: str = None, chat_id: int = None, last_seen: int = None, fingerprint: str = None):
+    global quorum_generation
+    quorum_generation += 1
     email = email.lower().strip()
     fingerprint = normalize_fingerprint(fingerprint)
     with _writer_transaction() as conn:
@@ -2164,7 +2232,17 @@ def find_peer(identifier: str) -> dict | None:
     finally:
         conn.close()
 
+def _drop_peer_probe_targets(cursor, email):
+    """Stop scanning what only this peer asked for; targets another peer also asked for stay, owned by it."""
+    cursor.execute("DELETE FROM probe_target_requesters WHERE peer = ?", (email,))
+    cursor.execute("""UPDATE probe_targets SET source_peer = (SELECT MIN(peer) FROM probe_target_requesters r WHERE r.url = probe_targets.url)
+                      WHERE source_peer = ? AND EXISTS (SELECT 1 FROM probe_target_requesters r WHERE r.url = probe_targets.url)""", (email,))
+    cursor.execute("DELETE FROM probe_targets WHERE source_peer = ?", (email,))
+
+
 def remove_peer(identifier: str) -> bool:
+    global quorum_generation
+    quorum_generation += 1
     peer = find_peer(identifier)
     if not peer:
         return False
@@ -2174,7 +2252,7 @@ def remove_peer(identifier: str) -> bool:
         cursor.execute("DELETE FROM peers WHERE email = ?", (email,))
         removed = cursor.rowcount > 0
         # Stop scanning targets that were mirrored from this peer
-        cursor.execute("DELETE FROM probe_targets WHERE source_peer = ?", (email,))
+        _drop_peer_probe_targets(cursor, email)
         _peer_last_seen_updates.pop((DB_PATH, peer["fingerprint"]), None)
         return removed
 
@@ -2235,9 +2313,10 @@ def bind_peer_identity(email: str, fingerprint: str = None, new_email: str = Non
             else:
                 if other:
                     cursor.execute("DELETE FROM peers WHERE email = ?", (new_email,))
-                    cursor.execute("DELETE FROM probe_targets WHERE source_peer = ?", (new_email,))
+                    _drop_peer_probe_targets(cursor, new_email)
                 cursor.execute("UPDATE peers SET email = ? WHERE email = ?", (new_email, email))
                 cursor.execute("UPDATE probe_targets SET source_peer = ? WHERE source_peer = ?", (new_email, email))
+                cursor.execute("UPDATE OR REPLACE probe_target_requesters SET peer = ? WHERE peer = ?", (new_email, email))
                 if not own_fp:
                     cursor.execute("UPDATE peer_measurements SET source_peer = ? WHERE source_peer = ?", (new_email, email))
                     _prune_peer_measurements(cursor, new_email)
@@ -2713,6 +2792,14 @@ def set_ping_baseline(ip: str, rtt_ms: float):
             "INSERT OR REPLACE INTO ping_baselines (ip, rtt_ms, updated_at) VALUES (?, ?, ?)",
             (ip, rtt_ms, int(time.time())))
 
+def set_ping_baselines(baselines: dict) -> None:
+    """Stores many ping baselines (ip -> ms) in one transaction."""
+    now = int(time.time())
+    with _writer_transaction() as conn:
+        conn.executemany("INSERT OR REPLACE INTO ping_baselines (ip, rtt_ms, updated_at) VALUES (?, ?, ?)",
+                         [(ip, rtt, now) for ip, rtt in baselines.items()])
+
+
 def get_peer_measurements_for_url(url: str, *, remote_only: bool = False) -> list[dict]:
     conn = _connect()
     try:
@@ -2724,6 +2811,27 @@ def get_peer_measurements_for_url(url: str, *, remote_only: bool = False) -> lis
         return [dict(r) for r in rows]
     finally:
         conn.close()
+
+def get_peer_measurements_for_urls(urls, *, remote_only: bool = False) -> dict:
+    """{url: rows} for many urls from one connection (rows as in get_peer_measurements_for_url)."""
+    urls = list(dict.fromkeys(urls))
+    out = {}
+    if not urls:
+        return out
+    conn = _connect()
+    try:
+        conn.row_factory = sqlite3.Row
+        source_filter = " AND source_peer IS NOT NULL" if remote_only else ""
+        for start in range(0, len(urls), 500):  # stay under SQLite's variable limit
+            chunk = urls[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(f"SELECT * FROM peer_measurements WHERE url IN ({marks}){source_filter} "
+                                    "ORDER BY node_name ASC", chunk):
+                out.setdefault(row["url"], []).append(dict(row))
+        return out
+    finally:
+        conn.close()
+
 
 def get_all_peer_measurements() -> list[dict]:
     conn = _connect()
@@ -2749,6 +2857,7 @@ def get_remote_measurement_counts() -> dict[str, int]:
 
 # Remote probe targets functions
 MAX_PROBE_TARGETS_PER_PEER = 200
+MAX_PROBE_TARGETS_TOTAL = max(1, int(os.getenv("MAX_PROBE_TARGETS_TOTAL", "2000")))  # active mirrored targets over all peers
 
 def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_per_source: int = MAX_PROBE_TARGETS_PER_PEER):
     if not targets:
@@ -2759,15 +2868,19 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
         ignore_patterns = [row[0] for row in cursor.fetchall()]
 
         now = int(time.time())
-        # Cap how many active probe targets a single peer can make this node scan
+        # Cap how many active probe targets a single requester can make this node scan
         known_urls = set()
         if source_peer and max_per_source:
             cursor.execute(
-                "SELECT url FROM probe_targets WHERE source_peer = ? AND last_seen >= ?",
+                "SELECT url FROM probe_target_requesters WHERE peer = ? AND last_seen >= ?",
                 (source_peer, now - 86400)
             )
             known_urls = set(row[0] for row in cursor.fetchall())
         new_slots = max(0, max_per_source - len(known_urls)) if (source_peer and max_per_source) else None
+        # Whatever the sources, the active mirrored targets stay bounded in total; a URL some peer already
+        # asked for costs no slot
+        active_urls = {row[0] for row in cursor.execute("SELECT url FROM probe_targets WHERE last_seen >= ?", (now - 86400,))}
+        total_slots = max(0, MAX_PROBE_TARGETS_TOTAL - len(active_urls))
 
         rows = []
         for item in targets[:200]:
@@ -2780,10 +2893,14 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
                 continue
             if not url or target_matches_ignore(url, ignore_patterns):
                 continue
-            if new_slots is not None and url not in known_urls:
-                if new_slots <= 0:
+            if url not in known_urls:
+                if (url not in active_urls and total_slots <= 0) or (new_slots is not None and new_slots <= 0):
                     continue
-                new_slots -= 1
+                if url not in active_urls:
+                    total_slots -= 1
+                    active_urls.add(url)
+                if new_slots is not None:
+                    new_slots -= 1
                 known_urls.add(url)
             name = str(item.get("name") or url[:MAX_NAME_LENGTH]).strip()
             chk_type = str(item.get("type") or "http").strip().lower()
@@ -2796,17 +2913,45 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
             rows.append((url, name, chk_type, kw, method, source_peer, now))
 
         if rows:
-            cursor.executemany('''
+            # The check settings stay with the peer that owns the target while it still asks for it (its own
+            # requester row seen in the last day); another requester only keeps the target alive (last_seen).
+            # Staleness is read from the owner's requester row, which this send has not touched yet (the
+            # requester rows are written after this statement), in the one batched statement.
+            owns = ("(probe_targets.source_peer IS excluded.source_peer OR probe_targets.source_peer IS NULL "
+                    "OR NOT EXISTS (SELECT 1 FROM probe_target_requesters r WHERE r.url = probe_targets.url "
+                    "AND r.peer = probe_targets.source_peer AND r.last_seen >= excluded.last_seen - 86400))")
+            cursor.executemany(f'''
                 INSERT INTO probe_targets (url, name, type, expected_keyword, http_method, source_peer, last_seen)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(url) DO UPDATE SET
-                    name = excluded.name,
-                    type = excluded.type,
-                    expected_keyword = excluded.expected_keyword,
-                    http_method = COALESCE(excluded.http_method, probe_targets.http_method),
-                    source_peer = COALESCE(excluded.source_peer, probe_targets.source_peer),
+                    name = CASE WHEN {owns} THEN excluded.name ELSE probe_targets.name END,
+                    type = CASE WHEN {owns} THEN excluded.type ELSE probe_targets.type END,
+                    expected_keyword = CASE WHEN {owns} THEN excluded.expected_keyword ELSE probe_targets.expected_keyword END,
+                    http_method = CASE WHEN {owns} THEN COALESCE(excluded.http_method, probe_targets.http_method)
+                                       ELSE probe_targets.http_method END,
+                    source_peer = CASE WHEN {owns} THEN COALESCE(excluded.source_peer, probe_targets.source_peer)
+                                       ELSE probe_targets.source_peer END,
                     last_seen = excluded.last_seen
             ''', rows)
+            if source_peer:
+                cursor.executemany(
+                    "INSERT INTO probe_target_requesters (url, peer, last_seen) VALUES (?, ?, ?) "
+                    "ON CONFLICT(url, peer) DO UPDATE SET last_seen = excluded.last_seen",
+                    [(r[0], source_peer, now) for r in rows])
+
+
+def get_probe_requesters(max_age_seconds: int = 86400) -> dict:
+    """{url: [peers that asked for it in the last day]} from one query, for the telemetry pass."""
+    conn = _connect()
+    try:
+        out = {}
+        for url, peer in conn.execute("SELECT url, peer FROM probe_target_requesters WHERE last_seen >= ?",
+                                      (int(time.time()) - max_age_seconds,)):
+            out.setdefault(url, []).append(peer)
+        return out
+    finally:
+        conn.close()
+
 
 def get_active_probe_targets(max_age_seconds: int = 86400) -> list[dict]:
     conn = _connect()
@@ -2892,6 +3037,7 @@ def add_ignored_probe_target(url: str, reason: str = "") -> int:
         measured = [row[0] for row in cursor.fetchall() if target_matches_ignore(row[0], [url])]
         for target in matched:
             cursor.execute("DELETE FROM probe_targets WHERE url = ?", (target,))
+            cursor.execute("DELETE FROM probe_target_requesters WHERE url = ?", (target,))
         for target in measured:
             cursor.execute("DELETE FROM peer_measurements WHERE url = ? AND node_name = ?", (target, local_node))
         return len(matched)
@@ -2910,6 +3056,16 @@ def is_probe_target_ignored(url: str) -> bool:
         return target_matches_ignore(url, [row[0] for row in cursor.fetchall()])
     finally:
         conn.close()
+
+def ignored_probe_urls(urls) -> set:
+    """Those of `urls` that /probeignore covers, from one read (see is_probe_target_ignored)."""
+    conn = _connect()
+    try:
+        patterns = [row[0] for row in conn.execute("SELECT url FROM ignored_probe_targets")]
+    finally:
+        conn.close()
+    return {u for u in urls if target_matches_ignore(u, patterns)} if patterns else set()
+
 
 def get_all_ignored_probe_targets() -> list[dict]:
     conn = _connect()
@@ -3305,6 +3461,33 @@ def get_chat_webxdc(dc_chat_id: int) -> dict:
         return dict(row) if row else {"webxdc_msg_id": None, "webxdc_state_hash": None, "webxdc_last_sent_at": None, "status_line_msg_id": None, "status_line_hash": None}
     finally:
         conn.close()
+
+
+def get_status_push_inputs(chat_ids, config_keys) -> tuple[dict, dict, dict]:
+    """Everything the 30 s status app audit reads about many chats, from one connection:
+    ({chat: chats row}, {config key: value} for config_keys, {chat: [monitor rows that show in the app]})."""
+    chat_ids = list(dict.fromkeys(chat_ids))
+    saved = {cid: {"webxdc_msg_id": None, "webxdc_state_hash": None, "webxdc_last_sent_at": None,
+                   "status_line_msg_id": None, "status_line_hash": None} for cid in chat_ids}
+    rows = {cid: [] for cid in chat_ids}
+    settings = {}
+    keys = list(dict.fromkeys(config_keys))
+    with contextlib.closing(_connect()) as conn:
+        conn.row_factory = sqlite3.Row
+        for i in range(0, len(chat_ids), 500):  # stay below SQLite's bound-parameter limit
+            chunk = chat_ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in conn.execute("SELECT dc_chat_id, webxdc_msg_id, webxdc_state_hash, webxdc_last_sent_at, "
+                                  f"status_line_msg_id, status_line_hash FROM chats WHERE dc_chat_id IN ({marks})", chunk):
+                saved[r["dc_chat_id"]] = {k: r[k] for k in r.keys() if k != "dc_chat_id"}
+            for r in conn.execute("SELECT dc_chat_id, id, name, url, type, status, alert_state, last_changed, degraded_since, "
+                                  f"maintenance_until, last_votes FROM resources WHERE dc_chat_id IN ({marks}) ORDER BY id", chunk):
+                rows[r["dc_chat_id"]].append(dict(r))
+        for i in range(0, len(keys), 500):
+            chunk = keys[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            settings.update((r[0], r[1]) for r in conn.execute(f"SELECT key, value FROM config WHERE key IN ({marks})", chunk))
+    return saved, settings, rows
 
 
 def set_chat_webxdc(dc_chat_id: int, msg_id: int, state_hash=None, last_sent_at=None):

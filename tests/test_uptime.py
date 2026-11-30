@@ -92,6 +92,8 @@ class TestUptimeBot(unittest.TestCase):
         bot._chat_ping_anti_spam.clear()
         bot._command_windows.clear()
         bot._command_warnings.clear()
+        bot._stale_checked_at.clear()
+        bot._quorum_ctx.update(at=float("-inf"))
         database._transport_stats_buffer.clear()
         # Unit tests mock the network; give probe connections a public address without real DNS
         bot._dns_cache.clear()
@@ -1038,8 +1040,12 @@ class TestUptimeBot(unittest.TestCase):
 
             # Running again without time advance -> no duplicate message
             mock_send.reset_mock()
+            bot._stale_checked_at.clear()  # the hourly throttle would hide a duplicate; test the level logic
             asyncio.run(bot.check_stale_downtime_notifications(res_after_7d, now))
             mock_send.assert_not_called()
+            asyncio.run(bot.check_stale_downtime_notifications(res_after_7d, now))  # throttled: not even read
+            mock_send.assert_not_called()
+            bot._stale_checked_at.clear()
 
             # 2. 14 days downtime -> Warning sent, level updated to 14
             with database._lock:

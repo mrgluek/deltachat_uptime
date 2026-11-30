@@ -239,8 +239,10 @@ class DatabaseLoadTests(unittest.TestCase):
               patch.object(database, "get_config", wraps=database.get_config) as read):
             asyncio.run(bot.push_status_apps())
         queue.assert_called_once_with(1, client, 1)
-        self.assertEqual(sum(call.args == ("webxdc_chat_name:1",) for call in read.call_args_list), 1)
-        self.assertLessEqual(read.call_count, 2)
+        # The chat name and every other setting come from the one batched read, not from get_config
+        self.assertEqual(sum(call.args == ("webxdc_chat_name:1",) for call in read.call_args_list), 0)
+        self.assertEqual(read.call_count, 0)
+        self.assertEqual(database.get_config("webxdc_chat_name:1"), "Renamed chat")
 
     def test_uptime_uses_end_range_and_includes_old_open_outages(self):
         monitor = database.add_resource(1, "https://uptime.example", "Uptime", "http")
@@ -282,7 +284,7 @@ class DatabaseLoadTests(unittest.TestCase):
         with database._writer_transaction() as conn:
             seed_cleanup(conn)
         deleted = database.cleanup_old_records()
-        self.assertTrue(all(count == 1 for count in deleted.values()), deleted)
+        self.assertTrue(all(count == 1 for table, count in deleted.items() if table != "ping_baselines"), deleted)
         with database._writer_transaction() as conn:
             for table in ("downtime_events", "partial_outages", "incidents"):
                 self.assertEqual(conn.execute(f"SELECT id FROM {table} ORDER BY id").fetchall(), [(1,), (3,)])

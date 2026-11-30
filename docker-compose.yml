@@ -30,6 +30,11 @@ services:
       # Watchdog (3.0.9): .env can change or disable them (UPTIME_WATCHDOG_SECONDS=0 turns it off)
       - UPTIME_WATCHDOG_SECONDS=${UPTIME_WATCHDOG_SECONDS:-900}
       - UPTIME_AUDIT_TIMEOUT_SECONDS=${UPTIME_AUDIT_TIMEOUT_SECONDS:-120}
+      # Limits against amplification (3.1.0), see the README
+      - MAX_MONITORS_PER_HOST=${MAX_MONITORS_PER_HOST:-10}
+      - MAX_MONITORS_PER_SENDER=${MAX_MONITORS_PER_SENDER:-500}
+      - MAX_PROBE_TARGETS_TOTAL=${MAX_PROBE_TARGETS_TOTAL:-2000}
+      - PROBE_ONLY_PER_HOST_PER_MINUTE=${PROBE_ONLY_PER_HOST_PER_MINUTE:-6}
     # CPU cap: 1 core by default, because Docker refuses a cap above the number of cores of the
     # host. On a host with 2 or more cores set UPTIME_CPUS=2 in .env (de2 runs with 2: at 1 core
     # the container was throttled about 23 periods a minute and votes timed out)

@@ -68,28 +68,59 @@ class TestAuditSecurity(unittest.TestCase):
     def test_f02_configured_key_requires_exact_match(self):
         database.set_admin_email("owner@example.org")
         database.set_admin_fingerprint(self.FP)
-        client, _ = self.sender()
+        client, event = self.sender()
         for fp, allowed in ((self.FP, True), ("CD" * 20, False), (None, False),
                             (self.FP + "," + "CD" * 20, False)):
             with self.subTest(fp=fp), patch("bot._get_contact_fingerprint", return_value=fp):
-                self.assertIs(bot._is_dc_admin(client, 1, 42), allowed)
+                self.assertIs(bot._is_dc_admin(client, 1, 42, msg=event.msg), allowed)
         self.assertIsNone(database.get_config("admin_chat_id"))
 
-    def test_f02_email_bootstrap_only_without_key(self):
+    def test_f02_address_alone_never_authorizes(self):
+        """Only an address is stored: an unencrypted message, or one without a readable key, is refused."""
         database.set_admin_email("owner@example.org")
-        client, _ = self.sender("OWNER@example.org")
-        self.assertTrue(bot._is_dc_admin(client, 1, 42))
+        client, event = self.sender("OWNER@example.org", encrypted=False)
+        with patch("bot._get_contact_fingerprint", return_value=self.FP):
+            self.assertFalse(bot._is_dc_admin(client, 1, 42, msg=event.msg))
+            self.assertFalse(bot._is_dc_admin(client, 1, 42))  # no message at all
+        client, event = self.sender("OWNER@example.org")
+        with patch("bot._get_contact_fingerprint", return_value=None):
+            self.assertFalse(bot._is_dc_admin(client, 1, 42, msg=event.msg))
+        self.assertIsNone(database.get_admin_fingerprint())
+
+    def test_f02_first_encrypted_message_binds_the_key_and_tells_the_admin(self):
+        database.set_admin_email("owner@example.org")
+        client, event = self.sender("OWNER@example.org")
+        with patch("bot._get_contact_fingerprint", return_value=self.FP), \
+             patch.object(bot, "_dc_send_msg_with_stats") as send:
+            self.assertTrue(bot._is_dc_admin(client, 1, 42, msg=event.msg))
+            self.assertEqual(database.get_admin_fingerprint(), self.FP)
+            send.assert_called_once()
+            self.assertIn("Admin key bound", send.call_args.args[3].text)
+            # From now on the key counts: another key with the same address is refused, and nothing is announced again
+            send.reset_mock()
+            with patch("bot._get_contact_fingerprint", return_value="CD" * 20):
+                self.assertFalse(bot._is_dc_admin(client, 1, 42, msg=event.msg))
+            self.assertTrue(bot._is_dc_admin(client, 1, 42, msg=event.msg))
+            send.assert_not_called()
         client.rpc.get_contact.return_value.address = "other@example.org"
-        self.assertFalse(bot._is_dc_admin(client, 1, 42))
+        self.assertFalse(bot._is_dc_admin(client, 1, 42, msg=event.msg))
+
+    def test_f02_stored_fingerprint_still_needs_an_encrypted_message(self):
+        """A spoofed unencrypted mail from the admin's address carries no key: the contact's stored key must not count."""
+        database.set_admin_email("owner@example.org")
+        database.set_admin_fingerprint(self.FP)
+        client, event = self.sender(encrypted=False)
+        with patch("bot._get_contact_fingerprint", return_value=self.FP):
+            self.assertFalse(bot._is_dc_admin(client, 1, 42, msg=event.msg))
 
     def test_f02_missing_key_warning_once_per_sender_per_hour(self):
         database.set_admin_fingerprint(self.FP)
-        client, _ = self.sender()
+        client, event = self.sender()
         with patch("bot._get_contact_fingerprint", return_value=None), \
              patch("bot.time.monotonic", side_effect=[0, 3599, 3600, 3600]), \
              patch.object(bot.logger, "warning") as warning:
             for sender in (42, 42, 42, 43):
-                self.assertFalse(bot._is_dc_admin(client, 1, sender, 50))
+                self.assertFalse(bot._is_dc_admin(client, 1, sender, 50, msg=event.msg))
         self.assertEqual(warning.call_count, 3)
         self.assertIn("fingerprint unavailable", warning.call_args.args[0])
         self.assertIsNone(database.get_config("admin_chat_id"))
@@ -114,13 +145,14 @@ class TestAuditSecurity(unittest.TestCase):
         self.assertEqual(client.rpc.get_contact.call_count, 2)
 
     def test_f06_environment_owner_authorization(self):
-        client, _ = self.sender()
+        client, event = self.sender()
         with patch.dict(os.environ, {"ADMIN_DC_EMAIL": "OWNER@example.org"}):
-            self.assertTrue(bot._is_dc_admin(client, 1, 42))
+            with patch("bot._get_contact_fingerprint", return_value=self.FP), patch.object(bot, "_dc_send_msg_with_stats"):
+                self.assertTrue(bot._is_dc_admin(client, 1, 42, msg=event.msg))
             self.assertEqual(database.get_admin_email(), "owner@example.org")
         with patch.dict(os.environ, {"ADMIN_DC_FINGERPRINT": self.FP}), \
              patch("bot._get_contact_fingerprint", return_value=self.FP):
-            self.assertTrue(bot._is_dc_admin(client, 1, 42))
+            self.assertTrue(bot._is_dc_admin(client, 1, 42, msg=event.msg))
             self.assertEqual(database.get_admin_fingerprint(), self.FP)
 
     def test_f06_initial_claim_stores_owner_together(self):

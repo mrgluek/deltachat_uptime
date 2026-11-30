@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-11-30
+
+Fixes of the security and load audit of 2026-11-30 (findings 1-11 and 13-15; 12 and 16 are not part of this release).
+
+### Security
+- **Batch cross-check requests no longer resolve DNS on the database pool.** `_parse_batch_targets` checks the format and literal addresses only; the name is resolved, validated and pinned by `run_single_check` (asynchronous, under the 30 s check deadline), and a name that resolves to a private address still never gets a connection and is answered as a skip. Before, one peer sending batches of slow-DNS names could hold all 10 database workers (about 5 s per target) and starve every check, alert and the scheduler's own database calls.
+- **Admin commands need an encrypted message and a stored key.** `_is_dc_admin` refuses a message without a padlock, also when a fingerprint is stored (a forged mail from the admin's address carries no key, but the core still has the contact's key). When only the admin's address is stored (`set_admin.py --email`, `ADMIN_DC_EMAIL`, a `/initadmin` before the key was known), the key of the **first encrypted message from that address** is bound as the admin's key and the admin is told in the reply; from then on only that key counts. Setups that already have a fingerprint (de2) are not locked out. Unencrypted admin commands (an unencrypted group) are refused now.
+- **Limits against amplification** for every sender but the admin: at most `MAX_MONITORS_PER_HOST` (10) monitors of one host per chat and `MAX_MONITORS_PER_SENDER` (500) monitors per sender over all chats (new column `resources.added_by`, the sender's address). Existing monitors are never removed or paused. Targets mirrored from peers are checked at most `PROBE_ONLY_PER_HOST_PER_MINUTE` (6) times a minute per host, and at most `MAX_PROBE_TARGETS_TOTAL` (2,000) of them are active over all peers (the per-peer cap of 200 stays).
+- **`BOT_SYNC_DATA`** has the per-sender command budget (30 a minute, like a command), the per-host and per-sender limits, and refuses private and local targets (`is_safe_target_url`, format only). HELLO, HELLO_ACK, CHECK_REQ and CHECK_RESP payloads above 16 KB are dropped before `json.loads` (they were parsed up to 8 MB before the sender was checked). An unencrypted HELLO matched to a peer by address alone no longer moves that peer's chat.
+- **Status page and status app show `redact_url(url)`** (credentials and secret query values are removed); a status link is made to be shared.
+- **Mirrored probe targets cannot be taken over:** a second peer sending a URL that another peer still sends (seen in the last day) no longer changes how it is checked or where its results go.
+
+### Fixed
+- **Outbox in the watchdog.** A fourth heartbeat, "outbox", beats before every job and every 30 s while the queue is empty, so it ages only while a send never returns (`rpc.send_msg` has no timeout). Before, one stuck send stopped all alerts and replies silently while the scheduler, audit and probe kept the process "alive".
+- **Telemetry:** a message with up to 200 metrics did one blocking DNS lookup per metric (10 s deadline, failures not cached, overload dropped the metrics as "unsafe"). Metrics are now checked for format and literal addresses only; the probe resolves and validates at connect time.
+- `_admin_contact_id` caches "not found" for 5 minutes (a changed admin or key is looked up at once). Before, an admin key contact the core did not know made every 30 s telemetry tick read all contacts (2 RPC calls each).
+
+### Changed
+- **Status apps (`push_status_apps`, every 30 s):** one query for all chats' rows and settings, one `get_existing_msg_ids` for all apps, name and member count from a 10-minute cache, and a chat whose inputs (dirty revision, monitor states, node votes, sent hash and time) are unchanged since the last audit that found nothing to send is skipped without a query or an RPC call. A chat rename shows up within 10 minutes (it was noticed on the next 30 s pass).
+- `trim_user_chats` runs hourly (was every 10 minutes; about 2 RPC calls per chat per pass over every chat the bot ever had). The peer-chat, hidden-update and app-retire trims keep their 10 minutes.
+- Cached for 10 s (and reset at once when the alert mode, share scope, admin chat or a peer changes): peer list, chat alert mode and share scope in `_quorum_resource_ids` (they were read per failing target on every check). The stale-downtime evaluation runs once an hour per monitor (it ran after every failed check; its thresholds are days). The status page reads the peer measurements of all monitors in one query (one per monitor before). A batch answer reads the `/probeignore` list once (once per target before).
+- Writes that ran on the event loop go to the database pool or a background writer: the peer activity stamp of a cross-check request, the held-report state and the ping baselines.
+- **Ping baselines** are written in one transaction every 10 s (one transaction per ping check that moved the average by 0.5 ms before), rows not updated for 30 days are deleted in the daily cleanup (a steady baseline is re-stamped daily), and `_ping_baseline_cache`, `_ping_bad_streaks`, `_path_traces` and `_path_trace_tasks` are bounded (5,000 / 5,000 / 2,000 / 200).
+
+### Wire
+- No change to the peer protocol or the app: every message and field is as in 3.0.9, so 3.0.9 and 3.1.0 nodes work together in any order. What changes is behaviour on the receiving side: 3.1.0 answers a batch target whose name resolves to a private address with a skip (3.0.9 refused it at parse and answered "Target refused", also a skip), and ignores a second peer's version of a target another peer still sends. A 3.0.9 peer that sends a CHECK_REQ/HELLO above 16 KB (none does; real ones are a few hundred bytes) would be ignored by 3.1.0.
+
+### Configuration
+- New: `MAX_MONITORS_PER_HOST`, `MAX_MONITORS_PER_SENDER`, `MAX_PROBE_TARGETS_TOTAL`, `PROBE_ONLY_PER_HOST_PER_MINUTE` (defaults above; passed by `docker-compose.yml`). Documented in the README.
+
+### Load
+Generated dataset (`python -m tools.loadbench.release310`, run on 3.0.9 and on 3.1.0, same Mac, 200 status-app chats of 3 monitors, 150 failing targets, 100-target batches, 200 metrics, 300-monitor page, 1,000 pinged addresses, 500 chats; DNS stubbed at 5 ms a lookup):
+
+| Path | 3.0.9 | 3.1.0 |
+|---|---|---|
+| Status apps, steady 30 s pass: database connections | 2,001 | 2 |
+| Status apps, steady 30 s pass: core RPC calls | 600 | 1 |
+| Status apps, steady 30 s pass: CPU | 170 ms | 9 ms |
+| Peer batch of 100 targets: DNS lookups on the database pool / time on one worker | 100 / 724 ms | 0 / 1 ms |
+| Telemetry message of 200 metrics: DNS lookups / handling time | 200 / 1,416 ms | 0 / 5 ms |
+| 150 failing targets, one check each: database connections / CPU | 450 / 179 ms | 7 / 58 ms |
+| Status page of 300 monitors: database connections | 301 | 2 |
+| First ping sample of 1,000 addresses: write transactions / CPU | 1,000 / 31 ms | 1 / 10 ms |
+| User chat trim, 500 chats: core RPC calls per hour | 6,000 | 1,000 |
+| Admin key contact unknown (100 contacts): core RPC calls per hour | 12,240 | 1,224 |
+
+Production size (about 150 targets, 8 peers, 7 status-app chats, journal 1-2k rows a day) is far below these; the status-app pass costs the same 2 queries and 1 RPC call for 7 or 200 chats. `tests/test_release_310.py` has a scale test for each path that fails on 3.0.9. New work per timer: the outbox thread wakes every 30 s when idle (one dictionary write); the ping baseline flush runs with the 10 s transport flush and does nothing when nothing changed; the new status-app signature parses the vote JSON of all status-app monitors once per 30 s (at most 3,000 rows in total). A py-spy profile of de2 and ru against the saved baseline, and the CPU checks 1 h and 24 h after deploy, follow the release.
+
 ## [3.0.9] - 2026-11-29
 
 ### Fixed

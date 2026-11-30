@@ -153,12 +153,18 @@ class TestDegradedVotes(unittest.TestCase):
 
 
 class TestPingSeries(unittest.TestCase):
+    def stored_baseline(self, ip):
+        bot.flush_ping_baselines()  # baselines are written in batches by the scheduler
+        return database.get_ping_baseline(ip)
+
     def setUp(self):
         self.orig_db = database.DB_PATH
         database.close_db()
         database.DB_PATH = TEST_DB
         database.init_db()
         bot._ping_baseline_cache.clear()
+        bot._ping_baseline_dirty.clear()
+        bot._ping_baseline_stored_at.clear()
         bot._path_traces.clear()
         bot._ping_bad_streaks.clear()
 
@@ -183,7 +189,7 @@ class TestPingSeries(unittest.TestCase):
         self.assertEqual(dgram.call_count, 5)
         self.assertIs(is_up, True)
         self.assertEqual((details, ms), ("43 ms", 43))
-        self.assertAlmostEqual(database.get_ping_baseline("93.184.216.34"), 43.0)
+        self.assertAlmostEqual(self.stored_baseline("93.184.216.34"), 43.0)
 
     def test_lossy_path_is_degraded_with_trace(self):
         bot.note_ping_sample("93.184.216.34", 60, False)
@@ -195,14 +201,14 @@ class TestPingSeries(unittest.TestCase):
         self.assertEqual(is_up, bot.CHECK_DEGRADED)
         self.assertEqual(details, "547 ms, loss 60%, usual 60 ms; trace: +324 ms between hop 6 a and hop 7 b")
         self.assertEqual(ms, 547)
-        self.assertEqual(database.get_ping_baseline("93.184.216.34"), 60.0)  # not learned
+        self.assertEqual(self.stored_baseline("93.184.216.34"), 60.0)  # not learned
 
     def test_first_bad_series_is_still_up(self):
         bot.note_ping_sample("93.184.216.34", 4, False)
         is_up, details, ms = self._check(AsyncMock(return_value=0.178))
         self.assertIs(is_up, True)
         self.assertEqual(details, "178 ms, usual 4 ms")  # reachable, but the details already tell
-        self.assertAlmostEqual(database.get_ping_baseline("93.184.216.34"), 4.0)  # not learned either
+        self.assertAlmostEqual(self.stored_baseline("93.184.216.34"), 4.0)  # not learned either
 
     def test_all_lost_is_down(self):
         is_up, details, _ = self._check(AsyncMock(side_effect=asyncio.TimeoutError()))

@@ -278,22 +278,12 @@ class TestPeerRTAuditFixes(_DbCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot._peer_metrics_timestamps[FP], 104)
         self.assertEqual(inbox.bytes, 0)
 
-    async def test_dns_waits_share_ten_second_batch_deadline(self):
-        queried = []
-
-        def submit(_executor, _slots, _lookup, host, _port):
-            def result(*, timeout):
-                queried.append((host, timeout))
-                if host == "slow1.example.org":
-                    self.advance(4)
-                    return [(None, None, None, None, ("8.8.8.8", 0))]
-                self.advance(timeout)
-                raise TimeoutError
-
-            return Mock(result=result)
-
+    async def test_metrics_do_no_dns_lookup(self):
+        """200 metrics must not cost a lookup each (3.1.0): names are validated for format only, the probe resolves them."""
+        calls = []
         metrics = [dict(TARGET, url=f"https://slow{i}.example.org") for i in range(1, 5)]
-        with patch.object(bot, "_submit_bounded", side_effect=submit), patch.object(bot, "_dns_cache", collections.OrderedDict()):
-            bot._apply_peer_metrics(self.peer, {"msg_id": "deadline", "metrics": metrics}, "mail")
-        self.assertEqual(queried, [("slow1.example.org", 5), ("slow2.example.org", 5), ("slow3.example.org", 1)])
-        self.assertEqual([row["url"] for row in database.get_active_probe_targets()], [metrics[0]["url"]])
+        with patch.object(bot, "_submit_bounded", side_effect=lambda *a, **k: calls.append(a)), \
+             patch.object(bot.socket, "getaddrinfo", side_effect=lambda *a, **k: calls.append(a)):
+            bot._apply_peer_metrics(self.peer, {"msg_id": "nodns", "metrics": metrics}, "mail")
+        self.assertEqual(calls, [])
+        self.assertEqual(len(database.get_active_probe_targets()), 4)

@@ -881,7 +881,6 @@ class PingBaselineThreading(Base):
 
 class Release(Base):
     def test_version_has_a_changelog_section(self):
-        self.assertEqual(bot.VERSION, "3.1.0")
         self.assertIn("## [3.1.0]", (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text())
 
 

@@ -124,6 +124,22 @@ class BigChatInTheAudit(Base):
         self.assertEqual(self.queued(NOW + 179), [1001])      # 299 s after the last send: still held
         self.assertEqual(self.queued(NOW + 180), [1000, 1001])  # 300 s
 
+    def test_delivery_holds_a_chat_with_30_monitors_to_300_seconds_too(self):
+        """_deliver_status_app rechecks the interval when the queued job runs, with the monitor count of the state
+        it has just built: dropping that count there would let a queued 30-monitor chat send after 60 s."""
+        self.build()
+        self.flip_down(1000)
+        self.flip_down(1001)
+        with patch("bot.time.time", return_value=NOW):
+            bot._deliver_status_app(1000, self.client, 1)
+            self.rpc.send_webxdc_status_update.assert_not_called()
+            bot._deliver_status_app(1001, self.client, 1)
+        self.assertEqual([c.args[1] for c in self.rpc.send_webxdc_status_update.call_args_list], [10010])
+        self.rpc.send_webxdc_status_update.reset_mock()
+        with patch("bot.time.time", return_value=NOW + 180):
+            bot._deliver_status_app(1000, self.client, 1)
+        self.assertEqual([c.args[1] for c in self.rpc.send_webxdc_status_update.call_args_list], [10000])
+
     def test_an_urgent_change_goes_at_once(self):
         self.build()
         self.run_pass(NOW - 100)

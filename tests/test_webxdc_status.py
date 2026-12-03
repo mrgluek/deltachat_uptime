@@ -121,29 +121,28 @@ class TestWebxdcStatus(unittest.TestCase):
         with patch("bot.time.time", return_value=10400):
             self.push()
             bot._deliver_status_app(1, self.client, 1, known_msg_id=321)
-            bot._update_status_line(1, self.client, 1)
             self.rpc.send_webxdc_status_update.assert_not_called()
             self.rpc.send_edit_request.assert_not_called()
             self.set_fields(self.rid, name="Urgent monitor edit")
             self.push()
             self.rpc.send_webxdc_status_update.assert_called_once()
             self.rpc.send_edit_request.assert_called_once()
-        # Incident transitions are urgent before the delayed chat notice exists.
+        # 3.1.2: a status flip alone is not urgent, it waits for the five-minute interval.
         with patch("bot.time.time", return_value=10410):
             database.update_resource_status(self.rid, "down", 1, "Timeout")
             self.push()
-        self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 2)
-        # Incident journal revisions are urgent too, even inside the five-minute interval.
+        self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 1)
+        # A confirmed incident start is urgent, even inside the five-minute interval.
         database.add_chat_event(1, "incident_start", "Example is down", ts=10420)
         with patch("bot.time.time", return_value=10420):
             self.push()
-        self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 3)
+        self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 2)
         # The original safety cap still applies to urgent sends.
         database.set_config("webxdc_updates:1", json.dumps([10420] * 30))
         self.set_fields(self.rid, name="Another edit")
         with patch("bot.time.time", return_value=10440):
             self.push()
-        self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 3)
+        self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 2)
 
     def test_snapshot_status_nodes_summary_and_timestamp_hash(self):
         partial = database.add_resource(1, "https://partial.example", "Partial", "http")

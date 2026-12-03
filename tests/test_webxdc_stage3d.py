@@ -80,7 +80,7 @@ class TestStage3d(unittest.TestCase):
         with patch('bot.time.time', return_value=10060):
             self.push()
         self.rpc.send_edit_request.assert_called_once_with(1, 322, '🔴 1 down: Example · 🟢 0 up')
-        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 3)
+        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 2)  # 3.1.2: the line edit adds none
         with patch('bot.time.time', return_value=10120):
             self.push()
         self.assertEqual(self.rpc.send_edit_request.call_count, 1)
@@ -89,11 +89,11 @@ class TestStage3d(unittest.TestCase):
         with patch('bot.time.time', return_value=10120):
             self.push()
         self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 3)
-        self.assertEqual(self.rpc.send_edit_request.call_count, 1)  # App used the last slot.
+        self.assertEqual(self.rpc.send_edit_request.call_count, 2)  # 3.1.2: the line follows the app update, uncapped.
         with patch('bot.time.time', return_value=13661):
             self.push()
         self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 3)
-        self.assertEqual(self.rpc.send_edit_request.call_count, 2)  # Pending line reconciled alone.
+        self.assertEqual(self.rpc.send_edit_request.call_count, 2)  # and is never sent on its own.
 
     def test_dirty_edit_bypasses_debounce_respects_core_interval(self):
         self.existing()

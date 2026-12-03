@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.2] - 2026-12-03
+
+### Changed
+- **Status apps: big chats now really get fewer mails.** 3.1.1 applied the 300 s interval to chats with 30+ monitors, but a sample of both hosts (36 min, the 90- and 68-monitor chats with fewer than 10 members) showed 19 of 24 sends were *urgent*, and urgent replaces the interval by 0. Three causes:
+  1. A monitor flipping to or from `down` marked the chat urgent directly in the check-result writer, before any incident was confirmed (13-28 bumps an hour on the day's average, three flapping monitors per host). That write is gone: a flip still changes the hashed state, so it goes out with the next non-urgent update (60 s in a small chat, 300 s in a big one). `webxdc_dirty` is read only by the status app audit and delivery (urgency and the skip signature); nothing else depended on the flip bump. **Writes per check result: one config upsert (and one extra SELECT) fewer on every flip, nothing else changes.**
+  2. In a chat on a long interval (10+ members, 30+ monitors, or an active live session), only a **confirmed incident start** and a **monitor edit** (add, remove, rename, change, pause, resume) skip the interval. incident end, partial outage start and end wait for the next update. Small chats keep today's rule. To know why the revision moved, a second config counter `webxdc_urgent:<chat>` is moved only by those two causes (the `journal_*` triggers and `add_chat_event` for `incident_start`) and read next to the dirty revision in the audit's one batched read (`_STATUS_PUSH_KEYS`); `webxdc_urgent_seen:<chat>` is what the last attempt started from. **The milder rule (every journal event urgent in a big chat, as before but without flips) is `BIG_CHAT_URGENT_ONLY_FOR_NEW_INCIDENTS = False` in `bot.py`.**
+  3. **The status-line edit follows the app update.** It is sent only after an app update that was sent, and only if the line text changed; it no longer adds its own entry to `webxdc_updates:<chat>` or counts against the cap (it did since 2.34.0, "edits share the app update cap": a runaway of failing line edits was bounded by the list). What bounds it now: one edit attempt per app send (so at most the cap an hour, never closer than the interval), the saved line hash moves only on success, and the repost of a missing line keeps its once-an-hour guard. A line that could not be edited stays stale until the next app update (it is no longer retried on its own every pass). Mail kind `status_line` is unchanged.
+- **What users of big chats see later than before:** a monitor going down or coming back shows in the app and in the pinned line with the next update, at most 5 minutes later (before: within 30 s, as an urgent bump) unless the outage is confirmed as an incident (`/report full`, default 2 min), which still goes out within a pass; an incident *end* and partial outage start/end show within 5 minutes, not within 30 s. Small chats (fewer than 10 members and fewer than 30 monitors) are unchanged except that a flip alone waits for the 60 s interval.
+- The second large chat of the sample (53 monitors, 10+ members, cap 12) logged "capped at 12-14 attempts" although it sent an app update only every 300 s or more: each app update whose line text changed (a monitor moving between up and partial) added a **second** list entry for the line edit, so 6-7 app updates an hour made 12-14 entries. With item 3 the list holds the app sends only.
+
+Load (simulated, real writers, journal functions, `push_status_apps`, `_deliver_status_app`, `_update_status_line`, one hour of 30 s passes, 90 monitors, 7 nodes, 3 members, a vote change every minute, three monitors flapping 1-3 min down):
+
+| | 3.1.1 | 3.1.2 |
+|---|---|---|
+| mails an hour, `report_full` 5 (app + line) | 16 + 14 = 30 (the cap; warning logged) | 12 + 11 = 23 |
+| mails an hour, `report_full` 0, 7.5 confirmed incidents an hour | 16 + 14 = 30 (cap, warning) | 13 + 12 = 25 |
+| the same with 9.5 incidents an hour | 16 + 14 = 30 (cap, warning) | 17 + 16 = 33 |
+| shortest gap between app mails | 60 s | 300 s (180 s with `report_full` 0: an incident start) |
+| second large chat, 53 monitors, 12 members, a change every 9 min: list entries an hour (app + line) | 14 (warning at 12) | 7 (= app mails) |
+| connections / core calls per 30 s pass, simulated big chat | 13.3 / 1.99 | 10.6-12.2 / 1.7-1.9 |
+| 200 status app chats, steady pass | 2 connections, 8 SQL statements, 1 core call | 2 connections, 9 SQL statements, 1 core call |
+| config writes of a down flip and its recovery in `record_check_results` | 2 | 0 |
+
+The 3.1.1 rows are held at 30 by the cap; without it the rate would have been higher. The audit reads two more config keys per chat in the same statement chunks (one more `IN (...)` statement at 200 chats); no connection, query, config read or RPC call per chat or per monitor is added in `push_status_apps`, `_deliver_status_app` reads its two revisions in one `get_configs` instead of two reads. With `report_full` 0 every flap is a confirmed incident start and urgent by design, so the mails follow the number of flaps.
+
+Compatibility: no column or table is added. The two revision keys are config rows; a 3.1.1 database has none (equal to "no urgent change"), and 3.1.1 never reads them, so a rollback to 3.1.1 works (it recreates its own triggers at start and goes back to its flip bump). The `journal_*` triggers are rewritten at start. Wire protocol between peers, the status app and its delta format: unchanged.
+
 ## [3.1.1] - 2026-12-01
 
 ### Changed

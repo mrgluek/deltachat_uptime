@@ -85,7 +85,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -7949,11 +7949,28 @@ def status_app_dirty(chat_id):
     return database.get_config(f"webxdc_dirty:{chat_id}") != database.get_config(f"webxdc_clean:{chat_id}")
 
 
-def status_app_urgent(chat_id):
-    dirty, clean, attempted = (f"webxdc_{key}:{chat_id}" for key in ("dirty", "clean", "attempt_revision"))
-    settings = database.get_configs((dirty, clean, attempted))
-    revision = settings.get(dirty)
-    return revision != settings.get(clean) and revision != settings.get(attempted)
+# 3.1.2: in a chat on a long interval (300 s: 10+ members or 30+ monitors; realtime chats, 1800 s, too) only a
+# confirmed incident start and a monitor edit skip the interval. incident_end, partial_start and partial_end
+# wait for the next update, like a status flip. Set this to False for the milder rule: every journal event
+# (incident_start/end, partial_start/end) and every edit is urgent in such a chat too, as in 3.1.1 without flips.
+BIG_CHAT_URGENT_ONLY_FOR_NEW_INCIDENTS = True
+
+
+def status_urgent(dirty, clean, attempted, urgent_rev, urgent_seen, long_interval=False):
+    """Does the chat's change skip the interval? dirty: moved by every journal event and edit; urgent_rev: moved only
+    by a confirmed incident start and by a monitor edit; clean/attempted/urgent_seen: what the last send or attempt
+    started from, so an urgent send that failed is retried after the interval, not at once."""
+    changed = dirty != clean and dirty != attempted
+    if long_interval and BIG_CHAT_URGENT_ONLY_FOR_NEW_INCIDENTS:
+        return changed and urgent_rev != urgent_seen
+    return changed
+
+
+def status_app_urgent(chat_id, long_interval=False):
+    keys = {name: f"webxdc_{name}:{chat_id}" for name in ("dirty", "clean", "attempt_revision", "urgent", "urgent_seen")}
+    settings = database.get_configs(tuple(keys.values()))
+    dirty, clean, attempted, urgent_rev, urgent_seen = (settings.get(keys[n]) for n in keys)
+    return status_urgent(dirty, clean, attempted, urgent_rev, urgent_seen, long_interval)
 
 
 def _status_update_json(state: dict, limit: int, info_line=None) -> str:
@@ -8064,7 +8081,12 @@ def _post_status_line(chat_id, bot, accid, text):
 
 
 def _update_status_line(chat_id, bot, accid, urgent=False):
-    """A separate outbox token and rolling-cap entry for each edit attempt."""
+    """Edit the pinned line to the current text. Queued only by _deliver_status_app, after an app update that was
+    sent, so it follows that update's interval and cap and has no rolling-cap entry of its own (3.1.2). Since 2.34.0
+    each attempt took an entry, so that a line whose edit keeps failing could not be retried without end; now an
+    attempt happens only once per app send (at most the cap an hour, never closer than the interval), the saved hash
+    moves only on success, and the repost of a missing line has its own once-an-hour guard (webxdc_line_reposted_at).
+    `urgent` is kept for the callers' signature."""
     if database.get_chat_report_app(chat_id) == "off":
         return
     saved = database.get_chat_webxdc(chat_id)
@@ -8073,12 +8095,6 @@ def _update_status_line(chat_id, bot, accid, urgent=False):
     if saved["status_line_hash"] == digest:
         return
     now = int(time.time())
-    updates = [ts for ts in json.loads(database.get_config(f"webxdc_updates:{chat_id}") or "[]") if now - ts < 3600]
-    cap = status_mail_cap(chat_id, _status_member_count(bot, accid, chat_id), urgent or status_app_urgent(chat_id))
-    if len(updates) >= cap:
-        _status_app_capped(chat_id, len(updates), now)
-        return
-    database.set_config(f"webxdc_updates:{chat_id}", json.dumps(updates + [now]))
     try:
         bot.rpc.send_edit_request(accid, saved["status_line_msg_id"], text)
         record_sent_mail("status_line")
@@ -8144,7 +8160,8 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         chat = bot.rpc.get_basic_chat_info(accid, chat_id)
         name = chat.get("name") if isinstance(chat, dict) else chat.name
         database.set_config(f"webxdc_chat_name:{chat_id}", str(name))
-        revision = database.get_config(f"webxdc_dirty:{chat_id}")
+        revisions = database.get_configs((f"webxdc_dirty:{chat_id}", f"webxdc_urgent:{chat_id}"))  # one read, before the state is built
+        revision, urgent_revision = revisions.get(f"webxdc_dirty:{chat_id}"), revisions.get(f"webxdc_urgent:{chat_id}")
         state = build_status_state(chat_id)
         info = bot.rpc.get_webxdc_info(accid, msg_id)
         def field(key, default):
@@ -8157,10 +8174,10 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
             return default
         limit = min(60000, int(field("sendUpdateMaxSize", 128000)))
         # The webxdc API expresses sendUpdateInterval in milliseconds.
-        urgent = status_app_urgent(chat_id)
         members = _status_member_count(bot, accid, chat_id)
-        interval = max(0 if urgent else status_mail_interval(chat_id, members, len(state["monitors"])),
-                       field("sendUpdateInterval", 10000) / 1000)
+        base_interval = status_mail_interval(chat_id, members, len(state["monitors"]))
+        urgent = status_app_urgent(chat_id, base_interval > STATUS_SHORT_INTERVAL)
+        interval = max(0 if urgent else base_interval, field("sendUpdateInterval", 10000) / 1000)
         digest = status_state_hash(state)
         full_digest = status_full_state_hash(state)
         refresh_due = status_app_refresh_due(chat_id, saved, state, now)
@@ -8172,8 +8189,9 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         if delta_app:
             state["snap"] = 1  # marks a full snapshot for the delta-aware app; hashes were taken before
         update = _status_update_json(state, limit, info_line)
+        # The line is edited only after an app update that went out, never on its own (it follows the update's interval)
         line_changed = saved["status_line_hash"] != _status_line_hash(status_line_text(state))
-        if (saved["webxdc_state_hash"] == digest and not first_state and not refresh_due and not line_changed) or (saved["webxdc_last_sent_at"] is not None
+        if (saved["webxdc_state_hash"] == digest and not first_state and not refresh_due) or (saved["webxdc_last_sent_at"] is not None
                 and now - saved["webxdc_last_sent_at"] < interval):
             return
         updates = json.loads(database.get_config(f"webxdc_updates:{chat_id}") or "[]")
@@ -8189,14 +8207,10 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         gap = max(60, field("sendUpdateInterval", 10000) / 1000) if first_state else interval
         if own_attempts and now - max(own_attempts) < gap:
             return
-        if saved["webxdc_state_hash"] == digest and not first_state and not refresh_due:
-            if line_changed:
-                dc_outbox.submit(lambda: _update_status_line(chat_id, bot, accid, urgent=urgent), priority=PRIO_UPDATE,
-                                 key=("status-line-edit", chat_id), label="edit status line", kind=None)
-            return
         # Count attempts durably too: retrying an uncertain RPC must not exceed the cap.
         database.set_config(f"webxdc_updates:{chat_id}", json.dumps(updates + [now]))
         database.set_config(f"webxdc_attempt_revision:{chat_id}", revision)
+        database.set_config(f"webxdc_urgent_seen:{chat_id}", urgent_revision)
         count = int(database.get_config(f"webxdc_update_count:{chat_id}") or 0)
         sent_record = _status_sent_record(state) if delta_app else None
         if delta_app and not first_state and not refresh_due and count % STATUS_DELTA_EVERY != 0:
@@ -8235,7 +8249,7 @@ STATUS_CHAT_INFO_TTL = 600  # name and member count of a status chat change rare
 _status_chat_info = {}      # chat id -> (bot, fetched at, name, member count)
 _status_push_sig = {}       # chat id -> inputs of the last audit that found nothing to send
 _STATUS_PUSH_KEYS = ("app_version", "posted_at", "reposted_at", "update_count", "pin_pending", "chat_name",
-                     "dirty", "clean", "attempt_revision", "full_state_hash", "updates")
+                     "dirty", "clean", "attempt_revision", "urgent", "urgent_seen", "full_state_hash", "updates")
 
 
 def _status_info_offset(chat_id) -> int:
@@ -8318,9 +8332,10 @@ async def push_status_apps():
                 if last_post is not None and now - int(last_post) < 3600:
                     continue
             elif not settings.get(f"webxdc_pin_pending:{chat_id}"):
-                dirty, clean, attempted = (settings.get(f"webxdc_{k}:{chat_id}") for k in ("dirty", "clean", "attempt_revision"))
+                dirty, clean, attempted, urgent_rev, urgent_seen = (
+                    settings.get(f"webxdc_{k}:{chat_id}") for k in ("dirty", "clean", "attempt_revision", "urgent", "urgent_seen"))
                 signature = (database.DB_PATH, msg_id, saved["webxdc_state_hash"], saved["webxdc_last_sent_at"],
-                             saved["status_line_hash"], saved["status_line_msg_id"], dirty, clean, attempted,
+                             saved["status_line_hash"], saved["status_line_msg_id"], dirty, clean, attempted, urgent_rev, urgent_seen,
                              settings.get(f"webxdc_update_count:{chat_id}"), settings.get(f"webxdc_full_state_hash:{chat_id}"),
                              _status_rows_signature(all_rows[chat_id], now))
                 known = _status_push_sig.get(chat_id)
@@ -8338,10 +8353,10 @@ async def push_status_apps():
                     await run_db(database.set_config, f"webxdc_chat_name:{chat_id}", name)
                 elif unchanged:
                     continue  # only the name cache had expired: same name, same inputs, no state to build
-                urgent = dirty != clean and dirty != attempted
                 realtime = (chat_id in STATUS_REALTIME_CHATS or settings.get(f"report_live:{chat_id}") == "on") and \
                     _status_realtime_msg_active(msg_id)
                 interval = status_mail_interval_for(realtime, members, len(all_rows[chat_id]))
+                urgent = status_urgent(dirty, clean, attempted, urgent_rev, urgent_seen, interval > STATUS_SHORT_INTERVAL)
                 if (saved["webxdc_last_sent_at"] is not None and now - saved["webxdc_last_sent_at"] < interval
                         and not urgent):
                     continue
@@ -8350,7 +8365,7 @@ async def push_status_apps():
                 if (status_state_hash(state) == saved["webxdc_state_hash"]
                         and not first_state
                         and not status_app_refresh_due(chat_id, saved, state, now, settings=settings)
-                        and saved["status_line_msg_id"] and saved["status_line_hash"] == _status_line_hash(status_line_text(state))):
+                        and saved["status_line_msg_id"]):  # a line that differs is edited with the next app update only
                     _status_push_sig[chat_id] = (signature, now)
                     continue
                 updates = json.loads(settings.get(f"webxdc_updates:{chat_id}") or "[]")
@@ -8374,6 +8389,7 @@ STATUS_REALTIME_CHATS = {int(x) for x in os.environ.get("STATUS_REALTIME_CHATS",
                          if x.isdigit()}
 REALTIME_EMAIL_INTERVAL = 1800
 LARGE_STATUS_CHAT_MIN_MEMBERS = 10
+STATUS_SHORT_INTERVAL = 60  # seconds between non-urgent mail updates of a small chat; anything longer is a "long interval" chat
 # A chat with this many monitors changes state (a node vote, a flapping target) about every minute, whatever
 # its member count: it gets the same five-minute interval as a chat with many members.
 LARGE_STATUS_CHAT_MIN_MONITORS = 30
@@ -8410,7 +8426,7 @@ def status_mail_interval_for(realtime_active, member_count=0, monitor_count=0) -
         return REALTIME_EMAIL_INTERVAL
     if member_count >= LARGE_STATUS_CHAT_MIN_MEMBERS or monitor_count >= LARGE_STATUS_CHAT_MIN_MONITORS:
         return 300
-    return 60
+    return STATUS_SHORT_INTERVAL
 
 
 def status_mail_interval(chat_id, member_count=0, monitor_count=0) -> int:

@@ -155,7 +155,6 @@ class TestWebxdcHotfix(unittest.TestCase):
                     with patch('bot.time.time', return_value=now):
                         self.push()
                         bot._deliver_status_app(1, self.client, 1)
-                        bot._update_status_line(1, self.client, 1)
                         database.close_db()
             self.assertEqual(len(logs.output), 2)
             self.assertTrue(all('Status app update capped in chat 1: 30 attempts in the last hour' in line
@@ -186,4 +185,5 @@ class TestWebxdcHotfix(unittest.TestCase):
         # Initial snapshot, real change, then a measurement refresh 30 minutes later.
         self.assertEqual(sent_at, [0, 15, 45])
         self.assertEqual(self.rpc.send_edit_request.call_count, 1)
-        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 4)
+        # 3.1.2: the line edit is no attempt of its own, so the list holds the three app updates
+        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 3)

@@ -85,7 +85,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -7744,10 +7744,16 @@ def _status_app_delta_mode_or_unknown() -> str:
         return "unknown"
 
 
+def _status_node_flags(monitor: dict) -> list:
+    """(node, status) of a monitor's votes in a stable order: the votes arrive in the order the peers
+    answered, and a change of order alone is not a change of state."""
+    return sorted(([node.get("node"), node.get("status")] for node in monitor.get("nodes", [])), key=lambda f: json.dumps(f, ensure_ascii=False))
+
+
 def _monitor_sig(monitor: dict) -> str:
     """8 hex characters over exactly the fields status_state_hash treats as significant."""
     content = [monitor.get(key) for key in ("id", "name", "url", "type", "status", "since")]
-    content.append([[node.get("node"), node.get("status")] for node in monitor.get("nodes", [])])
+    content.append(_status_node_flags(monitor))
     return hashlib.sha1(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:8]
 
 
@@ -7845,8 +7851,7 @@ def status_state_hash(state: dict) -> str:
     for monitor in state.get("monitors", []):
         item = {key: value for key, value in monitor.items()
                 if key in ("id", "name", "url", "type", "status", "since") or key.endswith("_omitted")}
-        item["nodes"] = [{key: node.get(key) for key in ("node", "status")}
-                         for node in monitor.get("nodes", [])]
+        item["nodes"] = [{"node": node, "status": status} for node, status in _status_node_flags(monitor)]
         content["monitors"].append(item)
     return _status_content_hash(content)
 
@@ -8154,7 +8159,7 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         # The webxdc API expresses sendUpdateInterval in milliseconds.
         urgent = status_app_urgent(chat_id)
         members = _status_member_count(bot, accid, chat_id)
-        interval = max(0 if urgent else status_mail_interval(chat_id, members),
+        interval = max(0 if urgent else status_mail_interval(chat_id, members, len(state["monitors"])),
                        field("sendUpdateInterval", 10000) / 1000)
         digest = status_state_hash(state)
         full_digest = status_full_state_hash(state)
@@ -8261,7 +8266,7 @@ def _status_rows_signature(rows, now) -> str:
     status, alert state, times, pause state and each node's vote status - but not latencies."""
     parts = []
     for r in rows:
-        nodes = [(v.get("node"), v.get("status")) for v in _votes_from_json(r.get("last_votes")) if isinstance(v, dict)]
+        nodes = sorted(((v.get("node"), v.get("status")) for v in _votes_from_json(r.get("last_votes")) if isinstance(v, dict)), key=str)
         parts.append((r["id"], r["name"], r["url"], r["type"], r["status"], r["alert_state"], r["last_changed"],
                       r["degraded_since"], r["maintenance_until"], (r["maintenance_until"] or 0) > now, nodes))
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
@@ -8336,7 +8341,7 @@ async def push_status_apps():
                 urgent = dirty != clean and dirty != attempted
                 realtime = (chat_id in STATUS_REALTIME_CHATS or settings.get(f"report_live:{chat_id}") == "on") and \
                     _status_realtime_msg_active(msg_id)
-                interval = REALTIME_EMAIL_INTERVAL if realtime else (300 if members >= LARGE_STATUS_CHAT_MIN_MEMBERS else 60)
+                interval = status_mail_interval_for(realtime, members, len(all_rows[chat_id]))
                 if (saved["webxdc_last_sent_at"] is not None and now - saved["webxdc_last_sent_at"] < interval
                         and not urgent):
                     continue
@@ -8369,6 +8374,9 @@ STATUS_REALTIME_CHATS = {int(x) for x in os.environ.get("STATUS_REALTIME_CHATS",
                          if x.isdigit()}
 REALTIME_EMAIL_INTERVAL = 1800
 LARGE_STATUS_CHAT_MIN_MEMBERS = 10
+# A chat with this many monitors changes state (a node vote, a flapping target) about every minute, whatever
+# its member count: it gets the same five-minute interval as a chat with many members.
+LARGE_STATUS_CHAT_MIN_MONITORS = 30
 # The app sends a heartbeat every 60 s; after three missed ones the bot leaves the channel,
 # so it does not keep gossiping to nobody. The next app open advertises again.
 REALTIME_IDLE_LEAVE = 180
@@ -8397,11 +8405,17 @@ def _status_realtime_msg_active(msg_id) -> bool:
         return bool(entry and entry.get("received") and time.time() - entry["last_seen"] < REALTIME_IDLE_LEAVE)
 
 
-def status_mail_interval(chat_id, member_count=0) -> int:
-    """Minimum seconds between non-urgent mail status updates in a chat."""
-    if _status_realtime_active(chat_id):
+def status_mail_interval_for(realtime_active, member_count=0, monitor_count=0) -> int:
+    if realtime_active:
         return REALTIME_EMAIL_INTERVAL
-    return 300 if member_count >= LARGE_STATUS_CHAT_MIN_MEMBERS else 60
+    if member_count >= LARGE_STATUS_CHAT_MIN_MEMBERS or monitor_count >= LARGE_STATUS_CHAT_MIN_MONITORS:
+        return 300
+    return 60
+
+
+def status_mail_interval(chat_id, member_count=0, monitor_count=0) -> int:
+    """Minimum seconds between non-urgent mail status updates in a chat."""
+    return status_mail_interval_for(_status_realtime_active(chat_id), member_count, monitor_count)
 
 
 def status_mail_cap_for(realtime_active, member_count=0, urgent=False):

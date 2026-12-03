@@ -499,7 +499,8 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_events_chat ON chat_events(dc_chat_id, id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_events_ts ON chat_events(ts)")
         # Track command and other local edits in the same locked transaction as the edit.
-        # Ordinary probe writes do not mark the chat dirty or produce journal entries.
+        # Ordinary probe writes (a status flip included) do not mark the chat dirty or produce journal entries.
+        # An edit moves both revisions: the dirty one (something changed) and the urgent one (a big chat does not wait).
         for action, reference, condition, kind, text in (
             ("INSERT", "NEW", "1", "monitor_added", "'➕ Added monitor ' || COALESCE(NULLIF(trim(NEW.name), ''), NEW.url)"),
             ("DELETE", "OLD", "1", "monitor_removed", "'➖ Removed monitor ' || COALESCE(NULLIF(trim(OLD.name), ''), OLD.url)"),
@@ -514,6 +515,8 @@ def init_db():
                 VALUES ({reference}.dc_chat_id, strftime('%s','now'), '{kind}', replace(replace(replace({text}, char(10), ' '), char(13), ' '), char(9), ' '));
                 INSERT OR REPLACE INTO config(key, value) VALUES ('webxdc_dirty:' || {reference}.dc_chat_id,
                     COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = 'webxdc_dirty:' || {reference}.dc_chat_id), 0) + 1);
+                INSERT OR REPLACE INTO config(key, value) VALUES ('webxdc_urgent:' || {reference}.dc_chat_id,
+                    COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = 'webxdc_urgent:' || {reference}.dc_chat_id), 0) + 1);
                 END""")
 
         # Partial outages: periods a target was unreachable from a minority of nodes (not downtime)
@@ -1164,7 +1167,7 @@ def delete_chat_data(dc_chat_id: int) -> int:
         cursor.execute("DELETE FROM config WHERE key = ?", (f"alert_mode:{dc_chat_id}",))
         for kind in ("partial", "full", "app", "app_notices_after", "live"):
             cursor.execute("DELETE FROM config WHERE key = ?", (f"report_{kind}:{dc_chat_id}",))
-        for key in ("webxdc_app_version", "webxdc_reposted_at", "webxdc_updates", "webxdc_chat_name", "webxdc_pin_pending", "webxdc_posted_at", "webxdc_update_count", "webxdc_last_info_event_id", "webxdc_dirty", "webxdc_clean", "webxdc_attempt_revision", "webxdc_unpin", "webxdc_line_reposted_at", "webxdc_line_post_attempt", "webxdc_line_posted_at", "webxdc_full_state_hash", "webxdc_cap_warning_at"):
+        for key in ("webxdc_app_version", "webxdc_reposted_at", "webxdc_updates", "webxdc_chat_name", "webxdc_pin_pending", "webxdc_posted_at", "webxdc_update_count", "webxdc_last_info_event_id", "webxdc_dirty", "webxdc_clean", "webxdc_urgent", "webxdc_urgent_seen", "webxdc_line_edits", "webxdc_attempt_revision", "webxdc_unpin", "webxdc_line_reposted_at", "webxdc_line_post_attempt", "webxdc_line_posted_at", "webxdc_full_state_hash", "webxdc_cap_warning_at"):
             cursor.execute("DELETE FROM config WHERE key = ?", (f"{key}:{dc_chat_id}",))
         cursor.execute("DELETE FROM chat_events WHERE dc_chat_id = ?", (dc_chat_id,))
         cursor.execute("DELETE FROM config WHERE key LIKE ?", (f"journal:%:{dc_chat_id}:%",))
@@ -1263,9 +1266,6 @@ def _apply_status_updates(cursor, updates: list[dict], now: int):
 
         old_status = row[0]
         if old_status != status:
-            if status == "down" or old_status == "down":
-                cursor.execute("SELECT dc_chat_id FROM resources WHERE id = ?", (resource_id,))
-                _touch_chat_locked(cursor, cursor.fetchone()[0])
             invalidate_uptime_cache(resource_id)
             cursor.execute('''
                 UPDATE resources 
@@ -3514,16 +3514,20 @@ def get_status_app_chats() -> list[int]:
 
 
 NOTIFY_EVENT_KINDS = ("incident_start", "incident_end", "partial_start", "partial_end")
+# Journal events that also move the urgent revision: a chat on the long interval does not wait for these.
+# (Monitor edits move it through the journal_* triggers.) The milder rule, where every NOTIFY_EVENT_KINDS
+# event is urgent in such a chat, is bot.BIG_CHAT_URGENT_ONLY_FOR_NEW_INCIDENTS = False; it needs no change here.
+URGENT_EVENT_KINDS = ("incident_start",)
 
 
-def _touch_chat_locked(cursor, dc_chat_id):
-    key = f"webxdc_dirty:{dc_chat_id}"
-    cursor.execute("INSERT OR REPLACE INTO config(key, value) VALUES (?, COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = ?), 0) + 1)", (key, key))
+def _touch_chat_locked(cursor, dc_chat_id, urgent=False):
+    for key in ((f"webxdc_dirty:{dc_chat_id}", f"webxdc_urgent:{dc_chat_id}") if urgent else (f"webxdc_dirty:{dc_chat_id}",)):
+        cursor.execute("INSERT OR REPLACE INTO config(key, value) VALUES (?, COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = ?), 0) + 1)", (key, key))
 
 
-def touch_chat(dc_chat_id: int):
+def touch_chat(dc_chat_id: int, urgent=False):
     with _writer_transaction() as conn:
-        _touch_chat_locked(conn, dc_chat_id)
+        _touch_chat_locked(conn, dc_chat_id, urgent)
 
 
 def add_chat_event(dc_chat_id: int, kind: str, text: str, ts=None, once=None):
@@ -3536,7 +3540,7 @@ def add_chat_event(dc_chat_id: int, kind: str, text: str, ts=None, once=None):
                 return None
             conn.execute("INSERT INTO config(key, value) VALUES (?, ?)", (key, str(now)))
         if kind in NOTIFY_EVENT_KINDS:
-            _touch_chat_locked(conn, dc_chat_id)
+            _touch_chat_locked(conn, dc_chat_id, kind in URGENT_EVENT_KINDS)
         return conn.execute("INSERT INTO chat_events(dc_chat_id, ts, kind, text) VALUES (?, ?, ?, ?)",
                             (dc_chat_id, now, kind, ' '.join(text.split())[:140])).lastrowid
 

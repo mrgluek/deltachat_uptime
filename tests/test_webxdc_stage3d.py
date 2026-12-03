@@ -80,11 +80,13 @@ class TestStage3d(unittest.TestCase):
         with patch('bot.time.time', return_value=10060):
             self.push()
         self.rpc.send_edit_request.assert_called_once_with(1, 322, '🔴 1 down: Example · 🟢 0 up')
-        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 3)
+        # 3.1.2: two lists, the app sends and the line edits, bound together by the cap
+        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 2)
+        self.assertEqual(len(json.loads(database.get_config('webxdc_line_edits:1'))), 1)
         with patch('bot.time.time', return_value=10120):
             self.push()
         self.assertEqual(self.rpc.send_edit_request.call_count, 1)
-        database.set_config('webxdc_updates:1', json.dumps([10060] * 29))
+        database.set_config('webxdc_updates:1', json.dumps([10060] * 28))  # plus the one line edit: 29 of 30
         self.set_fields(self.rid, status='up')
         with patch('bot.time.time', return_value=10120):
             self.push()

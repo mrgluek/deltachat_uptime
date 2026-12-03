@@ -186,4 +186,6 @@ class TestWebxdcHotfix(unittest.TestCase):
         # Initial snapshot, real change, then a measurement refresh 30 minutes later.
         self.assertEqual(sent_at, [0, 15, 45])
         self.assertEqual(self.rpc.send_edit_request.call_count, 1)
-        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 4)
+        # 3.1.2: the three app updates and the one line edit are in two lists
+        self.assertEqual(len(json.loads(database.get_config('webxdc_updates:1'))), 3)
+        self.assertEqual(len(json.loads(database.get_config('webxdc_line_edits:1'))), 1)

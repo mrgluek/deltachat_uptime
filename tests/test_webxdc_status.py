@@ -121,6 +121,7 @@ class TestWebxdcStatus(unittest.TestCase):
         with patch("bot.time.time", return_value=10400):
             self.push()
             bot._deliver_status_app(1, self.client, 1, known_msg_id=321)
+            bot._update_status_line(1, self.client, 1)
             self.rpc.send_webxdc_status_update.assert_not_called()
             self.rpc.send_edit_request.assert_not_called()
             self.set_fields(self.rid, name="Urgent monitor edit")
@@ -132,9 +133,9 @@ class TestWebxdcStatus(unittest.TestCase):
             database.update_resource_status(self.rid, "down", 1, "Timeout")
             self.push()
         self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 1)
-        # A confirmed incident start is urgent, even inside the five-minute interval.
-        database.add_chat_event(1, "incident_start", "Example is down", ts=10420)
-        with patch("bot.time.time", return_value=10420):
+        # A confirmed incident start is urgent, even inside the five-minute interval (after the 120 s floor).
+        database.add_chat_event(1, "incident_start", "Example is down", ts=10520)
+        with patch("bot.time.time", return_value=10520):
             self.push()
         self.assertEqual(self.rpc.send_webxdc_status_update.call_count, 2)
         # The original safety cap still applies to urgent sends.

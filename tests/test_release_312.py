@@ -586,7 +586,7 @@ class AuditCostIsUnchanged(StatusAppsAtScale):
 
 class Release(Base):
     def test_version_has_a_changelog_section_and_no_new_wire_or_schema_change(self):
-        self.assertEqual(bot.VERSION, "3.1.2")
+        self.assertGreaterEqual(tuple(map(int, bot.VERSION.split("."))), (3, 1, 2))
         self.assertIn("## [3.1.2]", (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text())
 
 

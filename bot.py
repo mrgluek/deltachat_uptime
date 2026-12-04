@@ -75,6 +75,7 @@ except Exception:
 import concurrent.futures
 import database
 import blockcheck
+import globalping
 import dc_fingerprint
 import peer_rt
 import transports_view
@@ -85,7 +86,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.1.2"
+VERSION = "3.2.0"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -364,7 +365,11 @@ PEER_CAP_BATCH_CHECK = "batch_check"
 # smtp:// targets go only to peers that announce this: older versions cannot check them
 # (they refuse the target and abstain, but a single /ping request would wait for the timeout)
 PEER_CAP_SMTP_CHECK = "smtp_check"
-OWN_PEER_CAPS = [PEER_CAP_BATCH_CHECK, PEER_CAP_SMTP_CHECK]
+# imaps:// targets (3.2.0): same rule, an older peer refuses the target and abstains
+PEER_CAP_IMAPS_CHECK = "imaps_check"
+OWN_PEER_CAPS = [PEER_CAP_BATCH_CHECK, PEER_CAP_SMTP_CHECK, PEER_CAP_IMAPS_CHECK]
+# Check type -> the capability a peer needs to check it (types not listed need none)
+PEER_CHECK_CAPS = {"smtp": PEER_CAP_SMTP_CHECK, "imaps": PEER_CAP_IMAPS_CHECK}
 PEER_CAP_RT = "rt1"
 PEER_CAPS_ANNOUNCE_INTERVAL = 600
 PEER_CAPS_ANNOUNCE_MAX_INTERVAL = 6 * 3600
@@ -1803,8 +1808,9 @@ def _peer_supports(peer: dict, cap: str) -> bool:
 
 
 def _peer_can_check(peer: dict, target: dict) -> bool:
-    """Whether a peer understands the target's check type (smtp:// needs PEER_CAP_SMTP_CHECK)."""
-    return (target.get("type") or "http") != "smtp" or _peer_supports(peer, PEER_CAP_SMTP_CHECK)
+    """Whether a peer understands the target's check type (smtp:// and imaps:// need a capability)."""
+    cap = PEER_CHECK_CAPS.get(target.get("type") or "http")
+    return cap is None or _peer_supports(peer, cap)
 
 
 def telemetry_interval(peer_count: int) -> int:
@@ -2263,7 +2269,7 @@ def _parse_batch_targets(raw) -> list:
         url, check_type = str(t.get("url") or ""), str(t.get("type") or "http")
         # Format and literal IPs only: no DNS here (this runs on the database pool). A name that resolves
         # to a private address is refused by run_single_check at the pinned connection, under its deadline.
-        if check_type not in ("http", "tcp", "ping", "smtp") or not is_safe_target_url(url, check_type, resolve_dns=False):
+        if check_type not in ("http", "tcp", "ping", "smtp", "imaps") or not is_safe_target_url(url, check_type, resolve_dns=False):
             targets.append(None)
             continue
         kw = t.get("expected_keyword")
@@ -2585,6 +2591,8 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
             "last_checked": r.get("last_checked") or now
         })
 
+    has_capped_types = any(m["type"] in PEER_CHECK_CAPS for m in shared_metrics)
+
     # 2. Results for probe targets, for every peer that asked for them (not only the one that owns the settings)
     probe_by_source = {}
     for pt in probe_targets or []:
@@ -2603,6 +2611,7 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
         for source in {(a or "").lower() for a in asked}:
             if source:
                 probe_by_source.setdefault(source, []).append(item)
+            has_capped_types = has_capped_types or item["type"] in PEER_CHECK_CAPS
 
     self_addr = _get_self_addr(dc_bot_instance, dc_accid)
     node_name = database.get_local_node_name()
@@ -2613,6 +2622,8 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
         change_gap = max(TELEMETRY_MIN_GAP, interval_for_peer(email, interval))
         idle_gap = max(TELEMETRY_IDLE_INTERVAL, change_gap)
         all_metrics = probe_by_source.get(email, []) + shared_metrics
+        if has_capped_types:   # an older peer would drop (or mis-handle) check types it does not know
+            all_metrics = [m for m in all_metrics if _peer_can_check(p, m)]
         identity = _peer_identity(p)
         rt_state = _telemetry_rt_peers.get(identity)
         match = _up_peer_rt_link(p.get("chat_id"), p.get("fingerprint"))
@@ -2897,6 +2908,7 @@ def parse_target(target: str) -> tuple[str, str]:
 
     • http(s)://...        -> http
     • smtp://host[:port]   -> smtp (STARTTLS, port 25 by default; 465 = implicit TLS)
+    • imaps://host[:port]  -> imaps (implicit TLS, greeting; port 993 by default)
     • host:port, [v6]:port -> tcp ("[2a00::1]:443")
     • host, IPv4, IPv6     -> ping ("2a00::1" or "[2a00::1]")"""
     target = target.strip()
@@ -2908,6 +2920,9 @@ def parse_target(target: str) -> tuple[str, str]:
 
     if target.lower().startswith("smtp://"):
         return "smtp", _parse_smtp_target(target)
+
+    if target.lower().startswith("imaps://"):
+        return "imaps", _parse_imaps_target(target)
 
     bracketed = re.match(r'^\[([^\]]+)\](?::(\d+))?$', target)
     if bracketed:
@@ -2966,6 +2981,42 @@ def _parse_smtp_target(target: str) -> str:
     return f"smtp://{host_fmt}" + ("" if port == SMTP_DEFAULT_PORT else f":{port}")
 
 
+IMAPS_DEFAULT_PORT = 993
+
+
+def _parse_imaps_target(target: str) -> str:
+    """imaps://host[:port] -> canonical "imaps://host" (port 993) or "imaps://host:port"."""
+    rest = target[len("imaps://"):]
+    if not rest or any(c in rest for c in "/?#@"):
+        raise ValueError("IMAPS targets are `imaps://host` or `imaps://host:port`, e.g. `imaps://mail.example.org`.")
+    bracketed = re.match(r'^\[([^\]]+)\](?::(\d+))?$', rest)
+    if bracketed:
+        ip6 = _ipv6_literal(bracketed.group(1))
+        if ip6 is None:
+            raise ValueError("Only IPv6 addresses go in brackets, e.g. `imaps://[2a00::1]:993`.")
+        host_fmt, port_s = f"[{ip6}]", bracketed.group(2)
+    else:
+        host, _, port_s = rest.partition(":")
+        if not _HOSTNAME_RE.match(host) or (port_s and not port_s.isdigit()):
+            raise ValueError("Invalid IMAPS target. Use `imaps://host` or `imaps://host:port`.")
+        host_fmt, port_s = host.lower(), port_s or None
+    port = int(port_s) if port_s else IMAPS_DEFAULT_PORT
+    if not 1 <= port <= 65535:
+        raise ValueError("Port must be between 1 and 65535.")
+    return f"imaps://{host_fmt}" + ("" if port == IMAPS_DEFAULT_PORT else f":{port}")
+
+
+def _imaps_host_port(url: str) -> tuple[str, int]:
+    """Host (IPv6 without brackets) and port of a canonical imaps:// target."""
+    rest = url[len("imaps://"):]
+    if rest.startswith("["):
+        host, _, port = rest[1:].partition("]")
+        port = port.lstrip(":")
+    else:
+        host, _, port = rest.partition(":")
+    return host.lower(), int(port) if port else IMAPS_DEFAULT_PORT
+
+
 def _smtp_host_port(url: str) -> tuple[str, int]:
     """Host (IPv6 without brackets) and port of a canonical smtp:// target."""
     rest = url[len("smtp://"):]
@@ -2978,8 +3029,8 @@ def _smtp_host_port(url: str) -> tuple[str, int]:
 
 
 def has_tls_certificate(url: str) -> bool:
-    """Targets whose certificate expiry is tracked: HTTPS sites and SMTP servers."""
-    return url.startswith("https://") or url.startswith("smtp://")
+    """Targets whose certificate expiry is tracked: HTTPS sites, SMTP and IMAPS servers."""
+    return url.startswith(("https://", "smtp://", "imaps://"))
 
 
 def target_type(target: str) -> str:
@@ -3660,6 +3711,8 @@ def _target_host(validated: str, check_type: str) -> str:
         return validated.rsplit(":", 1)[0].strip("[]").lower().strip()
     if check_type == "smtp":
         return _smtp_host_port(validated)[0]
+    if check_type == "imaps":
+        return _imaps_host_port(validated)[0]
     return validated.lower().strip()
 
 
@@ -3937,12 +3990,16 @@ async def send_admin_notification(text: str, *, wait_for_send=False) -> bool:
 # Uptime checks execution logic
 async def check_ssl_expiry(url: str, timeout: float = 10.0) -> tuple[int | None, str | None]:
     """
-    Connects to the HTTPS host (or the smtp:// server, via STARTTLS), fetches peer certificate and returns:
+    Connects to the HTTPS host (or the smtp:// server via STARTTLS, or the imaps:// server), fetches peer certificate and returns:
     (expiry_timestamp_epoch, None) on success, or (None, error_str) on failure.
     """
     try:
         if url.startswith("smtp://"):
             cert = await asyncio.wait_for(smtp_tls_handshake(url), timeout=timeout)
+            exp_ts = _cert_expiry_ts(cert)
+            return (exp_ts, None) if exp_ts else (None, "No certificate found")
+        if url.startswith("imaps://"):
+            cert = await asyncio.wait_for(imaps_tls_handshake(url), timeout=timeout)
             exp_ts = _cert_expiry_ts(cert)
             return (exp_ts, None) if exp_ts else (None, "No certificate found")
         parsed = urlparse(url)
@@ -4155,6 +4212,71 @@ async def smtp_tls_handshake(url: str, family: int | None = None) -> dict:
                 pass
 
 
+class IMAPCheckError(Exception):
+    """The IMAPS server answered, but not as a working IMAP server should (message is shown as is)."""
+
+
+IMAP_LINE_MAX = 4096
+
+
+async def _imap_read_line(reader) -> str:
+    try:
+        raw = await reader.readuntil(b"\n")
+    except asyncio.IncompleteReadError:
+        raise IMAPCheckError("IMAP: connection closed by server")
+    except asyncio.LimitOverrunError:
+        raise IMAPCheckError("IMAP: line too long")
+    return raw.decode("utf-8", "replace").rstrip("\r\n")
+
+
+async def _imap_capability_and_logout(reader, writer):
+    """Best effort, like the QUIT of the SMTP check: asks CAPABILITY and says LOGOUT so the server logs
+    an ordinary session. A server that skips either does not fail the check."""
+    writer.write(b"a1 CAPABILITY\r\n")
+    await writer.drain()
+    for _ in range(50):
+        line = await _imap_read_line(reader)
+        if line.lower().startswith("a1 "):
+            break
+    writer.write(b"a2 LOGOUT\r\n")
+    await writer.drain()
+    await _imap_read_line(reader)
+
+
+async def imaps_tls_handshake(url: str, family: int | None = None) -> dict:
+    """Connects to an imaps:// target over implicit TLS (SNI, trusted CA, host name checked), reads the
+    greeting ("* OK" or "* PREAUTH") and returns the verified certificate (ssl.getpeercert()).
+    Raises IMAPCheckError / ssl.SSLError / OSError on failure. No timeout here: callers wrap it
+    in asyncio.wait_for."""
+    host, port = _imaps_host_port(url)
+    ctx = ssl.create_default_context()
+    reader, writer = await _open_pinned_streams(host, port, family, ssl=ctx, server_hostname=host,
+                                                limit=IMAP_LINE_MAX)
+    try:
+        greeting = await _imap_read_line(reader)
+        head = greeting.upper().split(None, 2)[:2]
+        if head not in (["*", "OK"], ["*", "PREAUTH"]):
+            raise IMAPCheckError(f"IMAP: greeting {greeting[:100]!r}" if greeting else "IMAP: empty greeting")
+        ssl_obj = writer.get_extra_info("ssl_object")
+        cert = ssl_obj.getpeercert() if ssl_obj else None
+        if not cert:
+            raise IMAPCheckError("IMAP: no certificate")
+        try:
+            await asyncio.wait_for(_imap_capability_and_logout(reader, writer), timeout=3)
+        except Exception:
+            pass  # the check already passed; a slow goodbye does not make it fail
+        return cert
+    finally:
+        writer.close()
+        if asyncio.current_task().cancelling():
+            writer.transport.abort()
+        else:
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
 def _cert_expiry_ts(cert: dict) -> int | None:
     not_after_str = cert.get("notAfter") if cert else None
     if not not_after_str:
@@ -4275,19 +4397,24 @@ async def _annotate_block(resource, result):
     """Puts "SNI block?" / "DNS spoofing?" / "HTTP Host block?" before the error of a failed HTTP check
     when a second probe from this node points at filtering (see blockcheck.py). Only the text changes."""
     is_up, error, latency = result
-    if is_up is not False or resource.get("type") != "http" or not error:
+    if is_up is not False or resource.get("type") not in ("http", "imaps") or not error:
         return result
     if (error in (BLOCKED_TARGET_MSG, NO_IPV6_MSG) or _HTTP_STATUS_ERROR_RE.match(error)
             or "Missing keyword" in error or error.startswith("Redirect to blocked address")
+            or error.startswith("IMAP: ")   # the server answered, but not with an IMAP greeting
             or any(t in error for t in blockcheck.TAGS)):  # already diagnosed (the IPv4 re-check)
         return result  # the server answered, or the target is not ours to probe
     try:
-        parsed = urlparse(resource["url"])
-        host = parsed.hostname
+        if resource["type"] == "imaps":
+            host, port = _imaps_host_port(resource["url"])
+            use_tls = True   # implicit TLS: a cut SNI shows as a reset handshake, as on https
+        else:
+            parsed = urlparse(resource["url"])
+            host = parsed.hostname
+            use_tls = parsed.scheme == "https"
+            port = parsed.port or (443 if use_tls else 80)
         if not host or _literal_ip(host):
             return result
-        use_tls = parsed.scheme == "https"
-        port = parsed.port or (443 if use_tls else 80)
         ips = await probe_addresses(host, resource.get("family") if resource.get("family") in (4, 6) else None)
         tag = await blockcheck.diagnose_cached(host, port, use_tls, ips)
     except Exception as e:
@@ -4504,6 +4631,16 @@ async def _run_single_check(resource, session, keyword_error_limit):
             except ssl.SSLError as e:
                 return False, _short_ssl_error(e), int((time.time() - start_time) * 1000)
             except SMTPCheckError as e:
+                return False, str(e), int((time.time() - start_time) * 1000)
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            return True, f"{elapsed_ms} ms", elapsed_ms
+        elif rtype == "imaps":
+            # UP = implicit TLS with a certificate valid for this host, then an IMAP greeting (* OK / * PREAUTH)
+            try:
+                await asyncio.wait_for(imaps_tls_handshake(url, family), timeout=timeout)
+            except ssl.SSLError as e:
+                return False, _short_ssl_error(e), int((time.time() - start_time) * 1000)
+            except IMAPCheckError as e:
                 return False, str(e), int((time.time() - start_time) * 1000)
             elapsed_ms = int((time.time() - start_time) * 1000)
             return True, f"{elapsed_ms} ms", elapsed_ms
@@ -5536,8 +5673,8 @@ async def check_group_task(group, semaphore, session=None):
                    f"{'' if shown == local_word else ' by quorum, locally ' + local_word} ({r_err})"))
         await handle_check_result(r, r_up, r_err, latency_ms=latency_ms, status_written=True)
 
-    # Check SSL Certificate Expiry for HTTPS and SMTP targets (at most once per hour)
-    if rep.get("type") in ("http", "smtp") and has_tls_certificate(rep.get("url", "")):
+    # Check SSL Certificate Expiry for HTTPS, SMTP and IMAPS targets (at most once per hour)
+    if rep.get("type") in ("http", "smtp", "imaps") and has_tls_certificate(rep.get("url", "")):
         now = int(time.time())
         ssl_last_checked = rep.get("ssl_last_checked") or 0
         if now - ssl_last_checked >= 3600:
@@ -9739,13 +9876,14 @@ def help_command(bot, accid, event):
     
     help_text = (
         f"👋 Welcome to Delta Chat Uptime Bot {VERSION}!\n\n"
-        f"I monitor resource availability (HTTP, SMTP, TCP, Ping) and alert this chat if they go offline.\n\n"
+        f"I monitor resource availability (HTTP, SMTP, IMAPS, TCP, Ping) and alert this chat if they go offline.\n\n"
         f"**Public Commands:**\n"
         f"/ping [-4|-6] <target> [\"keyword\"] — Quick on-demand test & diagnostics without adding (`-6`: only over IPv6)\n"
         f"/add <target> [name] [\"keyword\"] — Monitor a resource. Target formats:\n"
         f"  • `https://example.com` (HTTP/HTTPS)\n"
         f"  • `https://api.site.com Health \"status:ok\"` (Keyword assertion)\n"
         f"  • `smtp://mail.example.com` (SMTP: STARTTLS + certificate, port 25; `:465` = TLS)\n"
+        f"  • `imaps://mail.example.com` (IMAPS: TLS + greeting + certificate, port 993)\n"
         f"  • `example.com:22` (TCP Port)\n"
         f"  • `example.com` (ICMP Ping)\n"
         f"  • `2a00::1`, `[2a00::1]:443` (IPv6: ping, TCP port)\n"
@@ -9779,6 +9917,7 @@ def help_command(bot, accid, event):
             f"/invitepeer — Generate SecureJoin E2EE invite link for pairing with other bots\n"
             f"/peers (or /probes) — List distributed peer bots and their status\n"
             f"/stats — Bot load, mail, peer traffic and relays\n"
+            f"/gping [from <place>[,<place>]] [limit N] <target> — Measure from other networks with Globalping: `host` (ping), `host:25` (TCP), `https://…` (HEAD), `dns host [MX]`, `trace host`. E.g. `/gping from RU gluek.info:25`\n"
             f"/rmcore — Delete core dump files in a private chat\n"
             f"/addpeer <email|link> [node_name] — Add remote peer bot (via email or SecureJoin invite)\n"
             f"/rmpeer <email|key> — Remove remote peer bot\n"
@@ -9997,6 +10136,7 @@ def ping_command(bot, accid, event):
                  "• `/ping 1.1.1.1` (ICMP Ping)\n"
                  "• `/ping 2606:4700:4700::1111` (ICMP Ping, IPv6)\n"
                  "• `/ping smtp://chatmail.uk` (SMTP: STARTTLS + certificate)\n"
+                 "• `/ping imaps://chatmail.uk` (IMAPS: TLS + greeting + certificate)\n"
                  "• `/ping example.com:443` (TCP Port)\n"
                  "• `/ping [2606:4700:4700::1111]:443` (TCP Port, IPv6)\n"
                  "• `/ping -6 example.com` (only over IPv6; `-4` only over IPv4)"
@@ -10176,6 +10316,45 @@ def ping_command(bot, accid, event):
         except RuntimeError:
             asyncio.run(_do_ping())
 
+@dc_cli.on(events.NewMessage(command="/gping"))
+@command_budget
+def gping_command(bot, accid, event):
+    """One Globalping measurement from probes in the places the user names (see globalping.py).
+    Admin only: the hourly budget is shared and a measurement is a request to a third party."""
+    msg = event.msg
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="🔒 /gping is available to the bot admin only."))
+        return
+    payload = event.payload.strip()
+    if not payload:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=globalping.USAGE))
+        return
+    _react(bot, accid, getattr(msg, "id", None), "⏳")
+
+    async def _do_gping():
+        reaction = "❌"
+        try:
+            try:
+                text = await globalping.run_gping(payload, user_agent=f"deltachat-uptime-bot/{VERSION}")
+                reaction = "☑️"
+            except globalping.GpingError as e:
+                text = f"❌ {e}"
+            except Exception as e:
+                logger.warning("/gping failed: %s", type(e).__name__)
+                text = "❌ /gping failed."
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=text))
+        finally:
+            _react(bot, accid, getattr(msg, "id", None), reaction)
+
+    if async_event_loop and async_event_loop.is_running():
+        asyncio.run_coroutine_threadsafe(_do_gping(), async_event_loop)
+    else:
+        try:
+            asyncio.get_running_loop().create_task(_do_gping())
+        except RuntimeError:
+            asyncio.run(_do_gping())
+
+
 @dc_cli.on(events.NewMessage(command="/add"))
 @command_budget
 def add_command(bot, accid, event):
@@ -10188,6 +10367,7 @@ def add_command(bot, accid, event):
                  "• `/add https://google.com Google` (HTTP)\n"
                  "• `/add https://api.site.com Health \"status:ok\"` (Keyword assertion)\n"
                  "• `/add smtp://chatmail.uk Mail` (SMTP: STARTTLS + certificate)\n"
+                 "• `/add imaps://chatmail.uk IMAP` (IMAPS: TLS + greeting + certificate)\n"
                  "• `/add google.com:443 Google TCP` (TCP)\n"
                  "• `/add google.com Google Ping` (Ping)\n"
                  "• `/add 2a00::1 Server` / `/add [2a00::1]:22 SSH` (IPv6 ping / TCP)"
@@ -12939,6 +13119,8 @@ def _apply_peer_metrics(peer, data, via, *, stamp=None):
         if monotonic() >= deadline:
             break
         if (isinstance(metric, dict) and _valid_peer_fields(metric)
+                # A peer that never announced the capability cannot have checked this type: no vote
+                and (metric.get("type") != "imaps" or _peer_supports(peer, PEER_CAP_IMAPS_CHECK))
                 # Format and literal addresses only, no DNS per metric: the probe resolves and validates the
                 # name at connect time, and a slow resolver must not drop the rest of the message
                 and is_safe_target_url(str(metric.get("url", "")), str(metric.get("type", "http")),
@@ -13009,7 +13191,7 @@ def _handle_sync_data(bot, accid, event):
             # Security: Force interval to be at least 60 seconds
             interval = max(60, interval)
 
-            if url and check_type in ("http", "ping", "tcp", "smtp"):
+            if url and check_type in ("http", "ping", "tcp", "smtp", "imaps"):
                 # Security: validate URL format and expected type
                 try:
                     keyword = item.get("expected_keyword")

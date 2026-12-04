@@ -205,7 +205,20 @@ def _regions(votes, limit=MAX_REGIONS) -> list:
     return out
 
 
-def _usable_row(row: dict, now: float, interval_of=None) -> str | None:
+FAIL_LIMIT_CAP = 300  # seconds: the longest a row whose local check fails may be old, for a short interval
+
+
+def failing_limit(interval: int, extra: float) -> int:
+    """How old an up answer may be for a monitor that the quorum overrules (alert_state up) while its own latest
+    local check fails: only such a monitor retries, and a monitor in alert (degraded, down) does not. A failing check
+    lasts longer than a healthy one (retries, timeouts, the vote), so the next stored result comes `interval + extra`
+    seconds after the last. The limit is that, but at least 2 * interval + 60, at most FAIL_LIMIT_CAP, and never
+    more than a 300 s monitor gets anyway (660 s)."""
+    base = 2 * interval + 60
+    return int(min(max(base, interval + extra), max(base, FAIL_LIMIT_CAP)))
+
+
+def _usable_row(row: dict, now: float, interval_of=None, failed_window=None) -> str | None:
     """None when the monitor can answer, else why not: "maintenance" or "stale" (also unchecked, paused)."""
     if (row.get("maintenance_until") or 0) > now:
         return "maintenance"
@@ -218,33 +231,59 @@ def _usable_row(row: dict, now: float, interval_of=None) -> str | None:
         # "degraded": a relay that is only locally down for days is checked less often, and its old "up by
         # quorum" must not stand in for a fresh one.
         interval = interval_of(row, interval, now)
-    return "stale" if now - last > 2 * interval + 60 else None
+    limit = 2 * interval + 60
+    if failed_window is not None and (row.get("alert_state") or "up") == "up" and _locally_failed(row):
+        limit = failing_limit(interval, failed_window(row.get("type")))
+    return "stale" if now - last > limit else None
 
 
-def monitor_answer(row: dict, node_name: str, now: float) -> dict:
+def _voting(votes) -> int:
+    """Entries that count as a voter: up, degraded or down (a masked "unstable" or an unanswered vote does not)."""
+    return sum(1 for v in votes if isinstance(v, dict) and v.get("status") in ("up", "degraded", "down"))
+
+
+def _locally_failed(row: dict) -> bool:
+    """This node's own latest measurement of the target failed and is as fresh as the monitor row (it was written
+    by the same check), so the stored votes belong to that failing check. (3.3.2)"""
+    return (row.get("local_status") in ("down", "degraded") and isinstance(row.get("local_checked"), int)
+            and isinstance(row.get("last_checked"), int) and row["local_checked"] >= row["last_checked"] - 1)
+
+
+def monitor_answer(row: dict, node_name: str, now: float, fail_votes: bool = False, vote_seen=None) -> dict | None:
     """What one monitor says: its stored quorum state, not a recomputation (7.2).
 
-    last_votes has no timestamp and is only rewritten while a monitor is not healthy, so it is read only
-    when status or alert_state is not "up"; a healthy monitor is one local vote."""
+    last_votes has no timestamp and is only rewritten while a monitor is not healthy or while this node's own
+    check of it fails (the quorum overrules it, or the node is masked as unstable), so it is read when status or
+    alert_state is not "up" or, with `fail_votes` (3.3.2), when the local measurement failed; otherwise a healthy
+    monitor is one local vote. With `fail_votes`, an up or degraded verdict needs two or more voters in
+    last_votes when they are read; otherwise there is no answer (None): never a single local vote that
+    contradicts the verdict. `vote_seen(row)` says whether this process has run a vote for the monitor's target:
+    a monitor in partial outage (alert_state degraded) keeps the votes of the last process until then (a restart),
+    and its fresh `last_checked` would make them look current, so it has no answer until the first vote ran."""
     status, alert = row.get("status"), row.get("alert_state") or "up"
     if alert not in ("up", "degraded", "down"):
         alert = "up"
     verdict = alert
     votes = []
-    if status != "up" or alert != "up":
+    from_votes = status != "up" or alert != "up" or (fail_votes and _locally_failed(row))
+    if from_votes:
         try:
             votes = json.loads(row["last_votes"]) if row.get("last_votes") else []
         except (TypeError, ValueError):
             votes = []
         if not isinstance(votes, list):
             votes = []
+        if fail_votes and verdict != "down" and _voting(votes) < 2:
+            return None
+        if fail_votes and verdict != "down" and alert != "up" and vote_seen is not None and not vote_seen(row):
+            return None
     local_only = not votes
     if local_only:
         latency = row.get("last_latency_ms")
         votes = [{"node": node_name, "status": "up" if status == "up" else "down", "latency_ms": latency,
                   "local": True}]
     regions = _regions(votes)
-    voters = sum(1 for v in votes if isinstance(v, dict) and v.get("status") in ("up", "degraded", "down"))
+    voters = _voting(votes)
     return {"verdict": verdict, "age": max(0, int(now - row["last_checked"])), "regions": regions,
             "voters": 1 if local_only else voters}
 
@@ -253,14 +292,19 @@ def _alert_rank(row: dict) -> int:
     return {"down": 2, "degraded": 1}.get(row.get("alert_state") or "up", 0)
 
 
-def _pick(rows: list, node_name: str, now: float) -> dict:
+def _pick(rows: list, node_name: str, now: float, fail_votes: bool = False, vote_seen=None) -> dict | None:
     """Several usable monitors of one target: the worst alert_state answers (down > degraded > up), the
-    freshest of those if they tie; the age is that row's own."""
-    worst = max(rows, key=lambda r: (_alert_rank(r), r.get("last_checked") or 0))
-    return monitor_answer(worst, node_name, now)
+    freshest of those if they tie; the age is that row's own. With `fail_votes` a row without an answer (no
+    votes to stand behind it) is left out."""
+    answers = [(r, monitor_answer(r, node_name, now, fail_votes, vote_seen)) for r in rows]
+    answers = [(r, a) for r, a in answers if a is not None]
+    if not answers:
+        return None
+    return max(answers, key=lambda ra: (_alert_rank(ra[0]), ra[0].get("last_checked") or 0))[1]
 
 
-def compose(plans: list[dict], rows: list[dict], node_name: str, now: float, interval_of=None) -> list[dict]:
+def compose(plans: list[dict], rows: list[dict], node_name: str, now: float, interval_of=None,
+            fail_votes: bool = False, failed_window=None, vote_seen=None) -> list[dict]:
     """One result per planned host, in order. `rows` are the monitors read in one query, already
     reduced to the share scope. Pure: no query per host or per check. `interval_of(row, interval, now)`
     gives the interval a monitor is really checked at (the down backoff)."""
@@ -280,13 +324,14 @@ def compose(plans: list[dict], rows: list[dict], node_name: str, now: float, int
             for mtype, url in candidates:
                 usable = []
                 for row in by_target.get((mtype, url.lower()), ()):
-                    why = _usable_row(row, now, interval_of)
+                    why = _usable_row(row, now, interval_of, failed_window if fail_votes else None)
                     maintenance = maintenance or why == "maintenance"
                     if why is None:
                         usable.append(row)
                 if usable:
-                    answer = _pick(usable, node_name, now)
-                    break
+                    answer = _pick(usable, node_name, now, fail_votes, vote_seen)
+                    if answer is not None:
+                        break
             if answer is None:
                 checks.append({"id": check_id, "verdict": "unknown", "basis": "none", "age": 0, "regions": []})
             else:

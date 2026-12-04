@@ -72,19 +72,28 @@ class Core:
 
 
 def build_dataset(chats=60, relays=150, filler=550, peers=8):
+    """Relays with i % 5 == 0 are down by quorum; those with i % 5 == 1 fail only on this node (3.3.2: up by quorum,
+    this node's own vote masked as unstable, 8 peers up, this node's own measurement of each target is down)."""
     now = int(time.time())
+    local = database.get_local_node_name()
+    lone_votes = json.dumps([{"node": local, "status": "unstable", "latency_ms": None, "error": "node network unstable",
+                              "local": True}] + [{"node": f"Node-{i}", "status": "up", "latency_ms": 40, "error": None}
+                                                 for i in range(8)])
     votes = json.dumps([{"node": f"Node-{i}", "status": "down" if i < 3 else "up", "latency_ms": 40, "error": None,
                          **({"local": True} if i == 0 else {})} for i in range(8)])
     with database._writer_transaction() as conn:
         for i in range(relays):
             host, chat = f"relay{i}.example.org", 100 + i % chats
             for url, mtype in ((f"{host}:993", "tcp"), (f"smtp://{host}:465", "smtp"), (f"{host}:587", "tcp")):
-                down = i % 5 == 0
+                down, lone = i % 5 == 0, i % 5 == 1
                 conn.execute(
                     "INSERT INTO resources (dc_chat_id, name, url, type, interval, status, last_checked, alert_state, "
                     "last_votes, maintenance_until, last_latency_ms) VALUES (?,?,?,?,?,?,?,?,?,0,40)",
                     (chat, url, url, mtype, 60, "down" if down else "up", now - 10, "down" if down else "up",
-                     votes if down else None))
+                     votes if down else (lone_votes if lone else None)))
+                if lone:
+                    conn.execute("INSERT INTO peer_measurements (url, node_name, status, last_checked, received_at) "
+                                 "VALUES (?,?,?,?,?)", (url, local, "down", now - 10, now - 10))
         for i in range(filler):
             conn.execute("INSERT INTO resources (dc_chat_id, name, url, type, interval, status, last_checked) "
                          "VALUES (?,?,?,?,60,'up',?)", (100 + i % chats, f"f{i}", f"https://filler{i}.example.org/", "http", now - 5))
@@ -125,6 +134,24 @@ def counting(core):
         counts.core = len(core.calls) - counts.core_start
 
 
+def _plan_for(hosts):
+    req = bot.sources.Request("0" * 16, int(time.time()), int(time.time()) + 60, "cmping", hosts,
+                              ["imaps993", "smtps465", "tcp587"])
+    plans, urls = bot.sources.plan_request(req, bot._source_host_safe)
+    local = bot.database.get_local_node_name() if getattr(bot, "SOURCE_LOCAL_FAIL_VOTES", False) else None
+    try:
+        rows, _ = bot.database.get_source_monitors(urls, (), local)
+    except TypeError:  # 3.3.0
+        rows, _ = bot.database.get_source_monitors(urls, ())
+    return plans, rows
+
+
+def _fail_kwargs():
+    if getattr(bot, "SOURCE_LOCAL_FAIL_VOTES", False):
+        return {"fail_votes": True, "failed_window": bot.failed_check_window}
+    return {}
+
+
 def message(text, chat_id, from_id=42, padlock=True, is_bot=False):
     from deltachat2.types import Message
     return Message({"id": 1, "from_id": from_id, "chat_id": chat_id, "text": text, "is_info": False,
@@ -150,7 +177,10 @@ def measure(name, fn, runs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=200)
+    parser.add_argument("--flag-off", action="store_true", help="SOURCE_LOCAL_FAIL_VOTES off (the 3.3.0 answers)")
     args = parser.parse_args()
+    if args.flag_off and hasattr(bot, "SOURCE_LOCAL_FAIL_VOTES"):
+        bot.SOURCE_LOCAL_FAIL_VOTES = False
     logging.disable(logging.WARNING)
     results = []
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
@@ -210,6 +240,10 @@ def main():
             row["sends"] = len(sent) // max(1, args.runs)
             row["response_bytes"] = max(sent) if sent else 0
             results.append(row)
+            answer = bot.sources.compose(*_plan_for(hosts), bot.database.get_local_node_name(), time.time(),
+                                         bot._source_row_interval, **_fail_kwargs())
+            row["relays_failing_only_here"] = {"voters": sorted({r["voters"] for r in answer[1::5]}),
+                                               "verdict": sorted({r["verdict"] for r in answer[1::5]})}
 
             def warm(i):
                 request(i, cold=False)

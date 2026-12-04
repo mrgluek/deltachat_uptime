@@ -40,6 +40,7 @@ services:
       - GLOBALPING_BUDGET_PER_HOUR=${GLOBALPING_BUDGET_PER_HOUR:-200}
       # Sources (3.3.0): 0 = ignore source messages and refuse /invitesource
       - SOURCES_ENABLED=${SOURCES_ENABLED:-1}
+      - SOURCE_LOCAL_FAIL_VOTES=${SOURCE_LOCAL_FAIL_VOTES:-1}
     # CPU cap: 1 core by default, because Docker refuses a cap above the number of cores of the
     # host. On a host with 2 or more cores set UPTIME_CPUS=2 in .env (de2 runs with 2: at 1 core
     # the container was throttled about 23 periods a minute and votes timed out)

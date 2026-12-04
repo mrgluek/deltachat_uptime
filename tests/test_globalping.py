@@ -55,6 +55,36 @@ class TestParser(unittest.TestCase):
         self.assertEqual((trace.kind, trace.host, trace.locations), ("trace", "example.com", ["DE"]))
         self.assertEqual(gp.parse_gping("trace:example.com").kind, "trace")
 
+    def test_trace_with_a_port_and_typographic_quotes(self):
+        req = gp.parse_gping("trace example.com:25")
+        self.assertEqual((req.kind, req.host, req.port), ("trace", "example.com", 25))
+        self.assertEqual(gp.parse_gping("trace:example.com:25").port, 25)
+        self.assertIsNone(gp.parse_gping("trace example.com").port)
+        self.assertEqual(req.title(), "trace example.com:25")
+        body = gp.build_body(req, "example.com")
+        self.assertEqual((body["type"], body["measurementOptions"]), ("mtr", {"packets": 3, "protocol": "TCP", "port": 25}))
+        self.assertNotIn("port", gp.build_body(gp.parse_gping("trace example.com"), "example.com")["measurementOptions"])
+        with self.assertRaises(gp.GpingError):
+            gp.parse_gping("trace example.com:99999")
+        for text in ('from \u201cNew York\u201d,Moscow example.com', 'from \u00abNew York\u00bb,Moscow example.com',
+                     'from "New York",Moscow example.com', 'from \u201eNew York\u201c,Moscow example.com'):
+            with self.subTest(text=text):
+                self.assertEqual(gp.parse_gping(text).locations, ["New York", "Moscow"])
+
+    def test_unquoted_place_with_spaces_says_quotes_are_needed(self):
+        with self.assertRaisesRegex(gp.GpingError, "needs quotes"):
+            gp.parse_gping("from New York example.com")
+        with self.assertRaisesRegex(gp.GpingError, "needs quotes"):
+            gp.parse_gping("from Hong Kong limit 2 example.com:25")
+
+    def test_dns_record_types_are_the_apis(self):
+        self.assertNotIn("CAA", gp.DNS_RECORD_TYPES)
+        api_enum = {"A", "AAAA", "ANY", "CNAME", "DNSKEY", "DS", "HTTPS", "MX", "NS", "NSEC", "PTR", "RRSIG",
+                    "SOA", "TXT", "SRV", "SVCB"}   # DnsQueryType in api.globalping.io/v1/spec.yaml, 2026-12-04
+        self.assertLessEqual(set(gp.DNS_RECORD_TYPES), api_enum)
+        with self.assertRaises(gp.GpingError):
+            gp.parse_gping("dns example.com CAA")
+
     def test_bad_input(self):
         for bad in ("", "from", "from RU", "limit 0 example.com", "limit 99 example.com", "limit x example.com",
                     "example.com:0", "example.com:70000", "ftp://example.com", "smtp://example.com",
@@ -99,7 +129,8 @@ class TestGuard(unittest.IsolatedAsyncioTestCase):
                    "224.0.0.1", "255.255.255.255", "240.0.0.1",   # multicast, broadcast, reserved
                    "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1",   # v6 loopback, unspecified, link-local, ULA
                    "ff02::1", "2001:db8::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1",   # multicast, doc, mapped v4
-                   "2002:c0a8:0101::1"):                      # 6to4 embedding 192.168.1.1
+                   "2002:c0a8:0101::1",                       # 6to4 embedding 192.168.1.1
+                   "fec0::1", "fec0:0:0:1::5"):               # deprecated site-local fec0::/10                      # 6to4 embedding 192.168.1.1
             await self.refused(ip)
             if ":" in ip:
                 await self.refused(f"[{ip}]")
@@ -130,15 +161,48 @@ class TestGuard(unittest.IsolatedAsyncioTestCase):
         await self.refused("nothing.example.com", nxdomain)
 
     async def test_dns_questions_may_name_a_domain_without_address_records(self):
-        async def nxdomain(host):
-            raise OSError("no address")
-        self.assertEqual(await gp.ensure_public_host("mailonly.example.com", resolver=nxdomain, allow_unresolved=True),
+        import socket
+        for errno in (socket.EAI_NONAME, socket.EAI_NODATA):
+            async def unresolved(host, errno=errno):
+                raise socket.gaierror(errno, "no address")
+            with self.subTest(errno=errno):
+                self.assertEqual(await gp.ensure_public_host("mailonly.example.com", resolver=unresolved,
+                                                             allow_unresolved=True), "mailonly.example.com")
+                with self.assertRaises(gp.GuardError):   # not for the other commands
+                    await gp.ensure_public_host("mailonly.example.com", resolver=unresolved)
+
+        async def empty(host):
+            return []
+        self.assertEqual(await gp.ensure_public_host("mailonly.example.com", resolver=empty, allow_unresolved=True),
                          "mailonly.example.com")
         # but one that does resolve is still checked, and the syntax rules still apply
         with self.assertRaises(gp.GuardError):
             await gp.ensure_public_host("x.example.com", resolver=public_resolver("10.0.0.1"), allow_unresolved=True)
         with self.assertRaises(gp.GuardError):
-            await gp.ensure_public_host("printer", resolver=nxdomain, allow_unresolved=True)
+            await gp.ensure_public_host("printer", resolver=empty, allow_unresolved=True)
+
+    async def test_a_failed_lookup_is_not_an_unresolved_name(self):
+        """A resolver timeout or SERVFAIL says nothing about where a split-horizon name points: refuse."""
+        import socket
+        failures = [socket.gaierror(socket.EAI_AGAIN, "try again"), socket.gaierror(socket.EAI_FAIL, "fail"),
+                    OSError("network unreachable"), ConnectionRefusedError()]
+
+        for exc in failures:
+            async def broken(host, exc=exc):
+                raise exc
+            with self.subTest(exc=repr(exc)), self.assertRaises(gp.GuardError):
+                await gp.ensure_public_host("db.corp.example.com", resolver=broken, allow_unresolved=True)
+
+        async def hangs(host):
+            await asyncio.sleep(30)
+        with patch.object(gp, "GUARD_DNS_TIMEOUT", 0.05), self.assertRaises(gp.GuardError):
+            await gp.ensure_public_host("slow.example.com", resolver=hangs, allow_unresolved=True)
+        loop = asyncio.get_running_loop()
+
+        async def default_resolver_fails(host, port, **kw):
+            raise socket.gaierror(socket.EAI_AGAIN, "try again")
+        with patch.object(loop, "getaddrinfo", default_resolver_fails), self.assertRaises(gp.GuardError):
+            await gp.ensure_public_host("db.corp.example.com", allow_unresolved=True)
 
     async def test_empty_dns_answer_is_refused(self):
         async def empty(host):
@@ -379,6 +443,80 @@ class TestRun(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(gp.Client().has_token)
         with patch.dict(os.environ, {"GLOBALPING_TOKEN": ""}):
             self.assertFalse(gp.Client().has_token)
+
+    async def test_one_session_for_the_whole_run(self):
+        sessions = []
+        calls = []
+        docs = [ping_doc("in-progress"), ping_doc("in-progress"), ping_doc("finished")]
+
+        class Resp:
+            def __init__(self, status, data):
+                self.status, self.headers, self._data = status, {}, data
+            async def json(self, **kw):
+                return self._data
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        class Session:
+            def __init__(self, **kw):
+                self.closed = False
+                sessions.append(self)
+            async def close(self):
+                self.closed = True
+            def request(self, method, url, **kw):
+                calls.append(method)
+                if method == "POST":
+                    return Resp(202, {"id": "abc12345XYZ", "probesCount": 2})
+                return Resp(200, docs.pop(0) if len(docs) > 1 else docs[0])
+
+        async def no_sleep(seconds):
+            pass
+        client = gp.Client(token="t", sleep=no_sleep)
+        with patch.object(gp.aiohttp, "ClientSession", Session):
+            await self.run_cmd("from RU,DE example.com", client)
+        self.assertEqual(calls, ["POST", "GET", "GET", "GET"])
+        self.assertEqual(len(sessions), 1)
+        self.assertTrue(sessions[0].closed)
+
+    async def test_slot_is_taken_before_the_dns_lookup_and_always_released(self):
+        started, release = [], asyncio.Event()
+
+        async def slow_resolver(host):
+            started.append(host)
+            await release.wait()
+            return ["93.184.216.34"]
+        client = FakeClient([ping_doc("finished")])
+        tasks = [asyncio.create_task(gp.run_gping("example.com", client=client, resolver=slow_resolver,
+                                                  budget=self.budget)) for _ in range(gp.MAX_IN_FLIGHT)]
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(started), gp.MAX_IN_FLIGHT)
+        # a burst beyond the cap never reaches the resolver
+        for _ in range(5):
+            with self.assertRaisesRegex(gp.GpingError, "running already"):
+                await gp.run_gping("example.com", client=client, resolver=slow_resolver, budget=self.budget)
+        self.assertEqual(len(started), gp.MAX_IN_FLIGHT)
+        release.set()
+        await asyncio.gather(*tasks)
+        self.assertEqual(gp._in_flight, 0)
+
+    async def test_slot_is_released_on_every_path(self):
+        client = FakeClient([ping_doc("finished")])
+        async def broken(host):
+            raise OSError("down")
+        for payload, resolver in (("example.com", broken), ("10.0.0.1", None), ("", None), ("from", None),
+                                  ("example.com", public_resolver("10.0.0.1"))):
+            with self.subTest(payload=payload), self.assertRaises(gp.GpingError):
+                await gp.run_gping(payload, client=client, resolver=resolver, budget=self.budget)
+            self.assertEqual(gp._in_flight, 0)
+        with patch.dict(os.environ, {"GLOBALPING_BUDGET_PER_HOUR": "1"}), self.assertRaises(gp.BudgetExceeded):
+            await self.run_cmd("example.com", client)
+        self.assertEqual(gp._in_flight, 0)
+        client2 = FakeClient([ping_doc()], create_reply=(429, {"Retry-After": "60"}, {}))
+        with self.assertRaises(gp.RateLimited):
+            await self.run_cmd("example.com", client2)
+        self.assertEqual(gp._in_flight, 0)
 
     async def test_concurrency_cap(self):
         gp._in_flight = gp.MAX_IN_FLIGHT

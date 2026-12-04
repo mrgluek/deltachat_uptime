@@ -44,7 +44,7 @@ POLL_PAUSES = (1.0, 1.0, 1.5, 2.0, 2.0, 3.0)   # after each answer; the last one
 GUARD_DNS_TIMEOUT = 5.0
 REPLY_MAX_PROBES = MAX_PROBES
 
-DNS_RECORD_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA", "CAA", "HTTPS", "SRV")
+DNS_RECORD_TYPES = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA", "HTTPS", "SRV")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -154,14 +154,18 @@ _INTERNAL_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".localdomain
                       ".corp", ".home", ".private", ".test", ".invalid", ".example", ".onion")
 
 
+# getaddrinfo errors that mean "this name has no address", as opposed to a lookup that failed
+_UNRESOLVED_ERRNOS = frozenset(getattr(socket, n) for n in ("EAI_NONAME", "EAI_NODATA") if hasattr(socket, n))
+
+
 def is_public_ip(ip) -> bool:
     """True only for globally routable unicast addresses. Private, loopback, link-local, CGNAT (100.64/10),
     documentation, benchmarking, multicast, unspecified and other reserved ranges are not public."""
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped:
             ip = ip.ipv4_mapped
-        elif ip.sixtofour or (ip.teredo is not None):
-            return False   # tunnels that embed an IPv4 address: not worth the question
+        elif ip.sixtofour or (ip.teredo is not None) or ip.is_site_local:
+            return False   # tunnels that embed an IPv4 address, and deprecated site-local fec0::/10
     return bool(ip.is_global) and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified
                                        or ip.is_loopback or ip.is_link_local or ip.is_private)
 
@@ -201,10 +205,14 @@ async def ensure_public_host(host: str, *, resolver=None, allow_unresolved: bool
             addresses = {info[4][0] for info in infos}
     except asyncio.TimeoutError:
         raise GuardError(f"Could not resolve `{host}` in time.")
-    except OSError:
-        if allow_unresolved:
+    except socket.gaierror as e:
+        # Only "no such name" and "name without address records" count as unresolved. A timeout, SERVFAIL
+        # (EAI_AGAIN, EAI_FAIL) or any other failure says nothing about where the name points: refuse.
+        if allow_unresolved and e.errno in _UNRESOLVED_ERRNOS:
             return host
         raise GuardError(f"`{host}` does not resolve here: nothing to measure.")
+    except OSError:
+        raise GuardError(f"`{host}` could not be checked: nothing to measure.")
     parsed = []
     for address in addresses:
         try:
@@ -249,6 +257,8 @@ class GpingRequest:
             return f"http {self.scheme}://{self.host}{'' if self.port is None else f':{self.port}'}{self.path}"
         if self.kind == "dns":
             return f"dns {self.record} {self.host}"
+        if self.kind == "trace" and self.port is not None:
+            return f"trace {self.host}:{self.port}"
         return f"{self.kind} {self.host}"
 
 
@@ -259,7 +269,7 @@ USAGE = (
     "• `example.com:25` (TCP ping to a port)\n"
     "• `https://example.com/` (HTTP HEAD)\n"
     "• `dns example.com [A|AAAA|MX|NS|TXT]` (what the probes' own resolvers answer; default A)\n"
-    "• `trace example.com` (MTR)\n\n"
+    "• `trace example.com` (MTR); `trace example.com:25` (MTR over TCP to that port)\n\n"
     "A place is a country code, city, ASN or network name: `RU`, `Moscow`, `AS12389`, `Rostelecom`. "
     "Default: RU, DE, NL, US. Example: `/gping from RU gluek.info:25`"
 )
@@ -268,8 +278,13 @@ USAGE = (
 def _clean_location(text: str) -> str:
     text = "".join(ch for ch in text if unicodedata.category(ch)[0] != "C").strip()
     if not text or len(text) > LOCATION_MAX_CHARS or not re.match(r"^[\w .+\-]+$", text):
-        raise GpingError("A place is a country code, city, ASN (AS12389) or network name, up to 64 characters.")
+        raise GpingError("A place is a country code, city, ASN (AS12389) or network name, up to 64 characters. "
+                         + _QUOTE_HINT)
     return text
+
+
+_TYPOGRAPHIC_QUOTES = {ord(c): '"' for c in "\u201c\u201d\u201e\u201f\u00ab\u00bb"}
+_QUOTE_HINT = 'A place with spaces needs quotes: `from "New York" example.com`.'
 
 
 def parse_gping(payload: str) -> GpingRequest:
@@ -277,6 +292,7 @@ def parse_gping(payload: str) -> GpingRequest:
     payload = (payload or "").strip()
     if not payload:
         raise GpingError(USAGE)
+    payload = payload.translate(_TYPOGRAPHIC_QUOTES)   # phones turn " into “ ”
     try:
         tokens = shlex.split(payload)
     except ValueError:
@@ -311,7 +327,12 @@ def parse_gping(payload: str) -> GpingRequest:
         i += 1
     if not rest:
         raise GpingError(USAGE)
-    req = _parse_target(rest)
+    try:
+        req = _parse_target(rest)
+    except GpingError as e:
+        if locations and len(rest) > 1 and str(e) == USAGE:
+            raise GpingError(_QUOTE_HINT)
+        raise
     req.locations = locations or []
     req.limit = limit
     if limit is not None and limit < len(req.location_list):
@@ -359,9 +380,9 @@ def _parse_target(rest: list) -> GpingRequest:
         return GpingRequest("dns", host, record=record)
     if kind == "trace":
         if len(args) != 1:
-            raise GpingError("Usage: `/gping trace <host>`")
+            raise GpingError("Usage: `/gping trace <host>[:port]`")
         host, port = _split_host_port(args[0], "host name")
-        return GpingRequest("trace", host, port=None)
+        return GpingRequest("trace", host, port=port)
     if len(rest) != 1:
         raise GpingError(USAGE)
     if "://" in first:
@@ -406,7 +427,10 @@ def build_body(req: GpingRequest, host: str) -> dict:
     elif req.kind == "dns":
         body.update(type="dns", timeout=PROBE_TIMEOUT, measurementOptions={"query": {"type": req.record}})
     else:
-        body.update(type="mtr", timeout=MTR_PROBE_TIMEOUT, measurementOptions={"packets": 3})
+        options = {"packets": 3}
+        if req.port is not None:
+            options.update(protocol="TCP", port=req.port)
+        body.update(type="mtr", timeout=MTR_PROBE_TIMEOUT, measurementOptions=options)
     return body
 
 
@@ -421,6 +445,12 @@ class Client:
         self.creates = 0
         self.polls = 0
         self.remaining = None      # X-RateLimit-Remaining of the last create, if sent
+        self._session = None       # one aiohttp session for the create and all polls of a run
+
+    async def aclose(self):
+        session, self._session = self._session, None
+        if session is not None:
+            await session.close()
 
     @property
     def has_token(self) -> bool:
@@ -428,17 +458,17 @@ class Client:
 
     async def request(self, method: str, path: str, json_body=None):
         """-> (status, headers, parsed JSON or None). The token appears only in this header."""
-        headers = {"User-Agent": self._user_agent, "Accept": "application/json"}
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
-        timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.request(method, API_URL + path, json=json_body, allow_redirects=False) as resp:
-                try:
-                    data = await resp.json(content_type=None)
-                except Exception:
-                    data = None
-                return resp.status, resp.headers, data
+        if self._session is None:
+            headers = {"User-Agent": self._user_agent, "Accept": "application/json"}
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=headers)
+        async with self._session.request(method, API_URL + path, json=json_body, allow_redirects=False) as resp:
+            try:
+                data = await resp.json(content_type=None)
+            except Exception:
+                data = None
+            return resp.status, resp.headers, data
 
     async def create(self, body: dict) -> tuple[str, int]:
         self.creates += 1
@@ -641,14 +671,16 @@ async def run_gping(payload: str, *, client: Client | None = None, resolver=None
     global _in_flight
     budget = budget or BUDGET
     req = parse_gping(payload)
-    host = await ensure_public_host(req.host, resolver=resolver, allow_unresolved=req.kind == "dns")
+    # The slot is taken before the guard's DNS lookup, so a burst of commands for slow names cannot start
+    # more lookups (each holds an executor thread until the resolver answers) than commands may run.
     if _in_flight >= MAX_IN_FLIGHT:
         raise GpingError("Two /gping measurements are running already: try again in a moment.")
     _in_flight += 1
+    client = client or Client(user_agent=user_agent)
     try:
+        host = await ensure_public_host(req.host, resolver=resolver, allow_unresolved=req.kind == "dns")
         cost = req.probe_count
         entry = budget.reserve(cost)
-        client = client or Client(user_agent=user_agent)
         kept = 0
         try:
             measurement_id, probes = await client.create(build_body(req, host))
@@ -676,3 +708,4 @@ async def run_gping(payload: str, *, client: Client | None = None, resolver=None
         return format_reply(req, doc, used=budget.used(), budget=hourly_budget(), remaining=client.remaining)
     finally:
         _in_flight -= 1
+        await client.aclose()

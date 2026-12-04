@@ -3999,7 +3999,7 @@ async def check_ssl_expiry(url: str, timeout: float = 10.0) -> tuple[int | None,
             exp_ts = _cert_expiry_ts(cert)
             return (exp_ts, None) if exp_ts else (None, "No certificate found")
         if url.startswith("imaps://"):
-            cert = await asyncio.wait_for(imaps_tls_handshake(url), timeout=timeout)
+            cert = await asyncio.wait_for(imaps_tls_handshake(url, deadline=time.monotonic() + timeout), timeout=timeout)
             exp_ts = _cert_expiry_ts(cert)
             return (exp_ts, None) if exp_ts else (None, "No certificate found")
         parsed = urlparse(url)
@@ -4243,11 +4243,15 @@ async def _imap_capability_and_logout(reader, writer):
     await _imap_read_line(reader)
 
 
-async def imaps_tls_handshake(url: str, family: int | None = None) -> dict:
+async def imaps_tls_handshake(url: str, family: int | None = None, *, deadline: float | None = None,
+                              marks: dict | None = None) -> dict:
     """Connects to an imaps:// target over implicit TLS (SNI, trusted CA, host name checked), reads the
     greeting ("* OK" or "* PREAUTH") and returns the verified certificate (ssl.getpeercert()).
-    Raises IMAPCheckError / ssl.SSLError / OSError on failure. No timeout here: callers wrap it
-    in asyncio.wait_for."""
+    Raises IMAPCheckError / ssl.SSLError / OSError on failure. Callers wrap it in asyncio.wait_for.
+
+    `marks["ready"]` is set (time.monotonic()) once the greeting and the certificate are in: the check has
+    its answer then and its latency ends there. The CAPABILITY/LOGOUT goodbye comes after, for at most 3 s
+    and never beyond `deadline` (time.monotonic()), so it cannot turn a good greeting into a timeout."""
     host, port = _imaps_host_port(url)
     ctx = ssl.create_default_context()
     reader, writer = await _open_pinned_streams(host, port, family, ssl=ctx, server_hostname=host,
@@ -4261,10 +4265,14 @@ async def imaps_tls_handshake(url: str, family: int | None = None) -> dict:
         cert = ssl_obj.getpeercert() if ssl_obj else None
         if not cert:
             raise IMAPCheckError("IMAP: no certificate")
-        try:
-            await asyncio.wait_for(_imap_capability_and_logout(reader, writer), timeout=3)
-        except Exception:
-            pass  # the check already passed; a slow goodbye does not make it fail
+        if marks is not None:
+            marks["ready"] = time.monotonic()
+        left = 3.0 if deadline is None else min(3.0, deadline - time.monotonic() - 0.5)
+        if left > 0:
+            try:
+                await asyncio.wait_for(_imap_capability_and_logout(reader, writer), timeout=left)
+            except Exception:
+                pass  # the check already passed; a slow goodbye does not make it fail
         return cert
     finally:
         writer.close()
@@ -4636,13 +4644,19 @@ async def _run_single_check(resource, session, keyword_error_limit):
             return True, f"{elapsed_ms} ms", elapsed_ms
         elif rtype == "imaps":
             # UP = implicit TLS with a certificate valid for this host, then an IMAP greeting (* OK / * PREAUTH)
+            marks, began = {}, time.monotonic()
             try:
-                await asyncio.wait_for(imaps_tls_handshake(url, family), timeout=timeout)
+                await asyncio.wait_for(imaps_tls_handshake(url, family, deadline=began + timeout, marks=marks),
+                                       timeout=timeout)
+            except asyncio.TimeoutError:
+                if "ready" not in marks:
+                    raise   # no greeting in time: DOWN as before
+                # the greeting arrived and only the goodbye ran late: the check is UP
             except ssl.SSLError as e:
                 return False, _short_ssl_error(e), int((time.time() - start_time) * 1000)
             except IMAPCheckError as e:
                 return False, str(e), int((time.time() - start_time) * 1000)
-            elapsed_ms = int((time.time() - start_time) * 1000)
+            elapsed_ms = int((marks.get("ready", time.monotonic()) - began) * 1000)   # ends at the greeting
             return True, f"{elapsed_ms} ms", elapsed_ms
         elif rtype == "ping":
             host = url.strip().strip("[]")
@@ -9917,7 +9931,7 @@ def help_command(bot, accid, event):
             f"/invitepeer — Generate SecureJoin E2EE invite link for pairing with other bots\n"
             f"/peers (or /probes) — List distributed peer bots and their status\n"
             f"/stats — Bot load, mail, peer traffic and relays\n"
-            f"/gping [from <place>[,<place>]] [limit N] <target> — Measure from other networks with Globalping: `host` (ping), `host:25` (TCP), `https://…` (HEAD), `dns host [MX]`, `trace host`. E.g. `/gping from RU gluek.info:25`\n"
+            f"/gping [from <place>[,<place>]] [limit N] <target> — Measure from other networks with Globalping: `host` (ping), `host:25` (TCP), `https://…` (HEAD), `dns host [MX]`, `trace host[:port]`. E.g. `/gping from RU gluek.info:25`\n"
             f"/rmcore — Delete core dump files in a private chat\n"
             f"/addpeer <email|link> [node_name] — Add remote peer bot (via email or SecureJoin invite)\n"
             f"/rmpeer <email|key> — Remove remote peer bot\n"

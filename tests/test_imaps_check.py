@@ -98,6 +98,8 @@ class TestImapsHandshake(unittest.IsolatedAsyncioTestCase):
         self.commands = []
         self.greeting = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n"
         self.answer_capability = True
+        self.greeting_delay = 0
+        self.closed = asyncio.Event()
         self.server_cert = (self.cert, self.key)
         self.server_names = []
         self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0, ssl=self._server_ctx())
@@ -124,6 +126,8 @@ class TestImapsHandshake(unittest.IsolatedAsyncioTestCase):
 
     async def _handle(self, reader, writer):
         try:
+            if self.greeting_delay:
+                await asyncio.sleep(self.greeting_delay)
             writer.write(self.greeting)
             await writer.drain()
             if not self.greeting.startswith(b"* OK") and not self.greeting.startswith(b"* PREAUTH"):
@@ -145,6 +149,7 @@ class TestImapsHandshake(unittest.IsolatedAsyncioTestCase):
             pass
         finally:
             writer.close()
+            self.closed.set()
 
     def url(self):
         return f"imaps://{HOST}:{self.port}"
@@ -197,6 +202,75 @@ class TestImapsHandshake(unittest.IsolatedAsyncioTestCase):
             is_up, details, _ = await bot.run_single_check(resource)
             self.assertFalse(is_up)
             self.assertTrue(details.startswith("IMAP: greeting"), details)
+
+    async def test_oversized_line(self):
+        self.greeting = b"* OK " + b"A" * 6000 + b"\r\n"
+        with self.assertRaisesRegex(bot.IMAPCheckError, "line too long"):
+            await asyncio.wait_for(bot.imaps_tls_handshake(self.url()), 10)
+
+    async def test_server_closes_before_the_greeting(self):
+        self.greeting = b""
+        with self.assertRaisesRegex(bot.IMAPCheckError, "connection closed"):
+            await asyncio.wait_for(bot.imaps_tls_handshake(self.url()), 10)
+
+    async def test_slow_greeting_reaches_the_timeout(self):
+        self.greeting_delay = 5
+        resource = {"id": 0, "url": self.url(), "type": "imaps"}
+        with patch("bot._prewarm_target_dns", AsyncMock(return_value=True)), \
+             patch("bot.is_safe_target_url", return_value=True), patch("bot.HTTP_REQUEST_TIMEOUT", 0.7), \
+             patch("bot.blockcheck.diagnose_cached", AsyncMock(return_value=None)):
+            is_up, details, _ = await bot.run_single_check(resource)
+        self.assertFalse(is_up)
+        self.assertEqual(details, "Timeout")
+
+    async def test_socket_is_closed_on_error_paths(self):
+        for greeting in (b"* BYE no\r\n", b"* OK " + b"A" * 6000 + b"\r\n"):
+            self.greeting = greeting
+            self.closed.clear()
+            with self.assertRaises(bot.IMAPCheckError):
+                await asyncio.wait_for(bot.imaps_tls_handshake(self.url()), 10)
+            await asyncio.wait_for(self.closed.wait(), 5)   # the server saw the connection end
+        # and on the timeout path: the transport is aborted, not left to a TLS close handshake
+        self.greeting, self.greeting_delay = b"* OK\r\n", 5
+        self.closed.clear()
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(bot.imaps_tls_handshake(self.url()), 0.5)
+        await asyncio.wait_for(self.closed.wait(), 6)
+
+    async def test_silent_capability_does_not_cost_latency_or_the_result(self):
+        self.answer_capability = False   # the server never answers CAPABILITY
+        resource = {"id": 0, "url": self.url(), "type": "imaps"}
+        with patch("bot._prewarm_target_dns", AsyncMock(return_value=True)), \
+             patch("bot.is_safe_target_url", return_value=True):
+            is_up, details, latency = await bot.run_single_check(resource)
+        self.assertTrue(is_up, details)
+        self.assertLess(latency, 1500)       # the 3 s wait for CAPABILITY is not in it
+        self.assertEqual(details, f"{latency} ms")
+
+    async def test_goodbye_is_capped_by_the_deadline(self):
+        self.answer_capability = False
+        marks = {}
+        began = __import__("time").monotonic()
+        cert = await asyncio.wait_for(
+            bot.imaps_tls_handshake(self.url(), deadline=began + 1.0, marks=marks), 10)
+        self.assertIn("notAfter", cert)
+        self.assertLess(__import__("time").monotonic() - began, 1.5)   # not 3 s
+        self.assertIn("ready", marks)
+
+    async def test_goodbye_that_hits_the_outer_timeout_stays_up(self):
+        self.answer_capability = False
+        resource = {"id": 0, "url": self.url(), "type": "imaps"}
+        real = bot.imaps_tls_handshake
+
+        async def no_cap(url, family=None, *, deadline=None, marks=None):
+            return await real(url, family, deadline=None, marks=marks)   # a handshake that ignores the cap
+
+        with patch("bot._prewarm_target_dns", AsyncMock(return_value=True)), \
+             patch("bot.is_safe_target_url", return_value=True), patch("bot.HTTP_REQUEST_TIMEOUT", 1.5), \
+             patch("bot.imaps_tls_handshake", no_cap):
+            is_up, details, latency = await bot.run_single_check(resource)
+        self.assertTrue(is_up, details)
+        self.assertLess(latency, 1000)
 
     async def test_check_adds_no_database_or_config_access(self):
         """The check runs on the existing timer per target: nothing in it reads the database or the config."""

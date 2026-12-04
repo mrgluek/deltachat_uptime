@@ -641,6 +641,27 @@ def init_db():
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_peers_last_seen ON peers(last_seen)')
 
+        # Sources (bound Bouncer clients, 3.3.0): their own tables, never the peers or peer_invites ones
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS sources (
+                fingerprint TEXT PRIMARY KEY,
+                email TEXT,
+                name TEXT,
+                chat_id INTEGER,
+                created_at INTEGER,
+                last_seen INTEGER,
+                version TEXT,
+                caps TEXT,
+                enabled INTEGER DEFAULT 1
+            )
+        ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS source_invites (
+                token TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            )
+        ''')
+
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS peer_traffic (
                 day TEXT NOT NULL,
@@ -2448,12 +2469,134 @@ def consume_peer_invite_token(token: str, now: int = None) -> bool:
         cursor.execute("DELETE FROM peer_invites WHERE token = ? AND expires_at >= ?", (token.strip(), cur_time))
         return cursor.rowcount > 0
 
+# Sources: bound Bouncer clients that may ask for relay verdicts (3.3.0). One-time invite tokens
+# (issued by /invitesource, consumed by an incoming SRC_HELLO) live in their own table: a token of the
+# peer table would let its holder become a peer (and the reverse).
+SOURCE_INVITE_TTL_SECONDS = 3600
+SOURCE_URL_CHUNK = 500  # stay below SQLite's bound-parameter limit
+
+def create_source_invite(ttl_seconds: int = SOURCE_INVITE_TTL_SECONDS, now: int = None) -> str:
+    cur_time = now if now is not None else int(time.time())
+    token = secrets.token_urlsafe(18)
+    with _writer_transaction() as conn:
+        conn.execute("DELETE FROM source_invites WHERE expires_at < ?", (cur_time,))
+        conn.execute("INSERT INTO source_invites (token, expires_at) VALUES (?, ?)", (token, cur_time + ttl_seconds))
+    return token
+
+def bind_source_with_token(token, fingerprint, email: str, name: str, chat_id: int, version: str = "",
+                           caps: list | None = None, now: int = None) -> str:
+    """Binds `fingerprint` as a source with a one-time invite token, in one transaction. Returns "ok",
+    "bad_token", "is_peer" (the key already belongs to a peer), "exists" (already a source) or "bad_key".
+    The token is spent only on "ok": a peer or a known source cannot burn it."""
+    fingerprint = normalize_fingerprint(fingerprint)
+    if not fingerprint:
+        return "bad_key"
+    if not token or not isinstance(token, str):
+        return "bad_token"
+    cur_time = now if now is not None else int(time.time())
+    with _writer_transaction() as conn:
+        if conn.execute("SELECT 1 FROM peers WHERE fingerprint = ?", (fingerprint,)).fetchone():
+            return "is_peer"
+        if conn.execute("SELECT 1 FROM sources WHERE fingerprint = ?", (fingerprint,)).fetchone():
+            return "exists"
+        spent = conn.execute("DELETE FROM source_invites WHERE token = ? AND expires_at >= ?",
+                             (token.strip(), cur_time))
+        if spent.rowcount < 1:
+            return "bad_token"
+        conn.execute(
+            "INSERT INTO sources (fingerprint, email, name, chat_id, created_at, last_seen, version, caps, enabled) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (fingerprint, (email or "").lower().strip(), (name or "Source").strip()[:64], chat_id, cur_time, cur_time,
+             (version or "")[:32], json.dumps(caps or [])))
+    return "ok"
+
+def get_source_by_fingerprint(fingerprint: str) -> dict | None:
+    fingerprint = normalize_fingerprint(fingerprint)
+    if not fingerprint:
+        return None
+    conn = _connect()
+    try:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM sources WHERE fingerprint = ?", (fingerprint,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+def get_all_sources() -> list[dict]:
+    conn = _connect()
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute("SELECT * FROM sources ORDER BY created_at ASC")]
+    finally:
+        conn.close()
+
+def touch_source(fingerprint: str, *, email: str = None, chat_id: int = None, version: str = None,
+                 caps: list | None = None, now: int = None):
+    """Records activity of a bound source and follows its address and chat (the key is the identity)."""
+    fingerprint = normalize_fingerprint(fingerprint)
+    if not fingerprint:
+        return
+    cur_time = now if now is not None else int(time.time())
+    sets, args = ["last_seen = ?"], [cur_time]
+    if email:
+        sets.append("email = ?"); args.append(email.lower().strip())
+    if chat_id:
+        sets.append("chat_id = ?"); args.append(chat_id)
+    if version is not None:
+        sets.append("version = ?"); args.append(str(version)[:32])
+    if caps is not None:
+        sets.append("caps = ?"); args.append(json.dumps(caps))
+    with _writer_transaction() as conn:
+        conn.execute(f"UPDATE sources SET {', '.join(sets)} WHERE fingerprint = ?", (*args, fingerprint))
+
+def find_source(identifier: str) -> dict | None:
+    """A source by name, by a fingerprint suffix of at least 8 hex digits, or by address. Ambiguous -> None."""
+    ident = (identifier or "").strip().lower()
+    if not ident:
+        return None
+    hits = [s for s in get_all_sources()
+            if ident in (s["fingerprint"].lower(), (s.get("name") or "").lower(), (s.get("email") or "").lower())
+            or (len(ident) >= 8 and re.fullmatch(r"[0-9a-f]+", ident) and s["fingerprint"].lower().endswith(ident))]
+    return hits[0] if len(hits) == 1 else None
+
+def remove_source(fingerprint: str) -> bool:
+    fingerprint = normalize_fingerprint(fingerprint)
+    if not fingerprint:
+        return False
+    with _writer_transaction() as conn:
+        return conn.execute("DELETE FROM sources WHERE fingerprint = ?", (fingerprint,)).rowcount > 0
+
+def get_source_monitors(urls, config_keys=()) -> tuple[list[dict], dict]:
+    """(monitors, settings): the monitors whose url is one of `urls` (compared case-insensitively: tcp
+    targets are stored as typed) and the config values for `config_keys`, all from ONE connection, in
+    chunks below the bound-parameter limit. Only the columns an answer needs."""
+    urls = list(dict.fromkeys(u.lower() for u in urls))
+    rows = []
+    conn = _connect()
+    try:
+        configs = dict(conn.execute(
+            f"SELECT key, value FROM config WHERE key IN ({','.join('?' * len(config_keys))})", list(config_keys))
+        ) if config_keys else {}
+        conn.row_factory = sqlite3.Row
+        for i in range(0, len(urls), SOURCE_URL_CHUNK):
+            chunk = urls[i:i + SOURCE_URL_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            rows.extend(dict(r) for r in conn.execute(
+                "SELECT id, dc_chat_id, url, type, status, alert_state, last_checked, interval, maintenance_until, "
+                f"last_latency_ms, last_votes FROM resources WHERE lower(url) IN ({marks})", chunk))
+    finally:
+        conn.close()
+    return rows, configs
+
 # Which local monitors are disclosed to peers: "admin" (chats the admin is in), "all" or "none"
 PEER_SHARE_SCOPES = ("admin", "all", "none")
 
-def get_peer_share_scope() -> str:
-    scope = (get_config("peer_share_scope") or os.getenv("PEER_SHARE_SCOPE", "admin")).strip().lower()
+def peer_share_scope_from(stored) -> str:
+    scope = (stored or os.getenv("PEER_SHARE_SCOPE", "admin")).strip().lower()
     return scope if scope in PEER_SHARE_SCOPES else "admin"
+
+def get_peer_share_scope() -> str:
+    return peer_share_scope_from(get_config("peer_share_scope"))
 
 def set_peer_share_scope(scope: str):
     scope = (scope or "").strip().lower()

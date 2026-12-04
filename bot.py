@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.1"
+VERSION = "3.3.2"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -97,6 +97,10 @@ DNS_DEADLINE = 5.0
 TITLE_DEADLINE = 5.0
 HTTP_REQUEST_TIMEOUT = 10.0
 HTTP_TOTAL_DEADLINE = min(45.0, 3 * HTTP_REQUEST_TIMEOUT)
+DNS_QUERY_TIMEOUT = 3.0   # one aiodns query attempt (seconds) ...
+DNS_QUERY_TRIES = 2       # ... and how often it is tried
+CHECK_RETRIES = 2         # a failed check of a monitor that is not in alert is repeated this often ...
+CHECK_RETRY_GAP = 30      # ... after this many seconds
 VOTE_ERROR_STORAGE_MAX = 200
 KEYWORD_SNIPPET_MAX = 80
 MISSING_KEYWORD_PREFIX = '200 OK (Missing keyword: "'
@@ -3625,7 +3629,7 @@ def _get_aiodns_resolver():
     loop = asyncio.get_running_loop()
     resolver = _aiodns_resolvers.get(loop)
     if resolver is None:
-        resolver = aiodns.DNSResolver(loop=loop, timeout=3.0, tries=2)
+        resolver = aiodns.DNSResolver(loop=loop, timeout=DNS_QUERY_TIMEOUT, tries=DNS_QUERY_TRIES)
         _aiodns_resolvers[loop] = resolver
     return resolver
 
@@ -5599,11 +5603,11 @@ async def check_group_task(group, semaphore, session=None):
     # DOWN or DEGRADED (those are re-checked every interval anyway).
     # Note: sleep(30) is executed OUTSIDE the semaphore so failing targets do not starve healthy checks!
     if not is_up and any(not _resource_in_alert(r) for r in group):
-        for retry in range(1, 3):
+        for retry in range(1, CHECK_RETRIES + 1):
             for r in group:
                 if not _resource_in_alert(r):
                     logger.info(redact_url(f"Retry {retry}/2 for resource {r['id']} ({r['name'] or r['url']}) in chat {r['dc_chat_id']}"))
-            await asyncio.sleep(30)
+            await asyncio.sleep(CHECK_RETRY_GAP)
             res = await check_network_probe(rep, semaphore, session=session)
             if len(res) == 3:
                 is_up, error_msg, latency_ms = res
@@ -6261,6 +6265,25 @@ def effective_check_interval(interval: int, status: str | None, down_since: int 
         if down_for >= after:
             return max(interval, every)
     return interval
+
+
+def check_attempt_seconds(check_type: str | None) -> float:
+    """The longest a failing attempt of one check can take. Every type runs under the one overall deadline of
+    run_single_check (HTTP_TOTAL_DEADLINE: DNS, connect or handshake, redirects, the block diagnosis); tcp, smtp and
+    imaps normally end at their 10 s connect timeout plus an uncached DNS lookup, but the deadline is the bound.
+    A ping is an echo series and a DNS lookup."""
+    if check_type == "ping":
+        return PING_COUNT * PING_SPACING + PING_TIMEOUT + DNS_QUERY_TIMEOUT * DNS_QUERY_TRIES
+    return HTTP_TOTAL_DEADLINE
+
+
+def failed_check_window(check_type: str | None) -> float:
+    """What a failing check of a monitor that is not in alert adds to the time between two stored results: the
+    attempts, the pauses between them, the scheduler's slot slack (a due check starts up to 15 s late) and a vote
+    that is waited for (batch window, peers' time and one more mail hop)."""
+    attempts = (1 + CHECK_RETRIES) * check_attempt_seconds(check_type) + CHECK_RETRIES * CHECK_RETRY_GAP
+    vote = CROSS_CHECK_BATCH_WINDOW + CROSS_CHECK_BATCH_TIMEOUT + 5
+    return attempts + 15 + vote
 
 
 def format_every(seconds: int) -> str:
@@ -13369,6 +13392,9 @@ def _handle_sync_data(bot, accid, event):
 # Own tables, own marker family and own tokens: a source is never a peer and a peer is never a source.
 # A request is answered from monitors that exist; nothing is probed and no peer is asked (sources.py).
 SOURCES_ENABLED = os.getenv("SOURCES_ENABLED", "1").strip().lower() not in ("0", "off", "false", "no")
+# 3.3.2: a monitor whose latest local check of the target failed (the quorum overrules it) is answered from its
+# stored votes, not as one local "up" vote. Off: the 3.3.0 answers.
+SOURCE_LOCAL_FAIL_VOTES = os.getenv("SOURCE_LOCAL_FAIL_VOTES", "1").strip().lower() not in ("0", "off", "false", "no")
 SOURCE_ACK_GAP = 600  # a bound source repeating its HELLO gets the ACK again at most this often (seconds)
 _source_limiter = sources.SourceLimiter()
 _source_lock = threading.Lock()
@@ -13557,11 +13583,14 @@ def _answer_source_request(bot, accid, req, node_name: str, now: float) -> str:
     plans, urls = sources.plan_request(req, _source_host_safe)
     rows = []
     if urls:
-        found, settings = database.get_source_monitors(urls, ("peer_share_scope", "admin_chat_id"))
+        found, settings = database.get_source_monitors(
+            urls, ("peer_share_scope", "admin_chat_id"), node_name if SOURCE_LOCAL_FAIL_VOTES else None)
         rows = _filter_peer_shareable_resources(
             bot, accid, found, scope=database.peer_share_scope_from(settings.get("peer_share_scope")),
             admin_chat=settings.get("admin_chat_id"))
-    return sources.ok_response(req.req_id, sources.compose(plans, rows, node_name, now, _source_row_interval), node_name, VERSION, now)
+    results = sources.compose(plans, rows, node_name, now, _source_row_interval, fail_votes=SOURCE_LOCAL_FAIL_VOTES,
+                             failed_window=failed_check_window)
+    return sources.ok_response(req.req_id, results, node_name, VERSION, now)
 
 
 def _source_row_interval(row: dict, interval: int, now: float) -> int:

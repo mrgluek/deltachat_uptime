@@ -2566,10 +2566,14 @@ def remove_source(fingerprint: str) -> bool:
     with _writer_transaction() as conn:
         return conn.execute("DELETE FROM sources WHERE fingerprint = ?", (fingerprint,)).rowcount > 0
 
-def get_source_monitors(urls, config_keys=()) -> tuple[list[dict], dict]:
+def get_source_monitors(urls, config_keys=(), local_node=None) -> tuple[list[dict], dict]:
     """(monitors, settings): the monitors whose url is one of `urls` (compared case-insensitively: tcp
     targets are stored as typed) and the config values for `config_keys`, all from ONE connection, in
-    chunks below the bound-parameter limit. Only the columns an answer needs."""
+    chunks below the bound-parameter limit. Only the columns an answer needs.
+
+    With `local_node` (this node's name) each monitor also carries `local_status` and `local_checked`: this
+    node's own latest measurement of the target (peer_measurements, one primary-key probe per row inside the
+    same statement, no further query). Both are NULL when there is none."""
     urls = list(dict.fromkeys(u.lower() for u in urls))
     rows = []
     conn = _connect()
@@ -2578,12 +2582,17 @@ def get_source_monitors(urls, config_keys=()) -> tuple[list[dict], dict]:
             f"SELECT key, value FROM config WHERE key IN ({','.join('?' * len(config_keys))})", list(config_keys))
         ) if config_keys else {}
         conn.row_factory = sqlite3.Row
+        columns = ("r.id, r.dc_chat_id, r.url, r.type, r.status, r.alert_state, r.last_checked, r.interval, "
+                   "r.maintenance_until, r.last_latency_ms, r.last_changed, r.last_votes")
+        join, lead = "", []
+        if local_node is not None:
+            columns += ", m.status AS local_status, m.last_checked AS local_checked"
+            join, lead = " LEFT JOIN peer_measurements m ON m.url = r.url AND m.node_name = ?", [local_node]
         for i in range(0, len(urls), SOURCE_URL_CHUNK):
             chunk = urls[i:i + SOURCE_URL_CHUNK]
             marks = ",".join("?" * len(chunk))
             rows.extend(dict(r) for r in conn.execute(
-                "SELECT id, dc_chat_id, url, type, status, alert_state, last_checked, interval, maintenance_until, "
-                f"last_latency_ms, last_changed, last_votes FROM resources WHERE lower(url) IN ({marks})", chunk))
+                f"SELECT {columns} FROM resources r{join} WHERE lower(r.url) IN ({marks})", lead + chunk))
     finally:
         conn.close()
     return rows, configs

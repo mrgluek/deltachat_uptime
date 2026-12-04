@@ -13589,8 +13589,14 @@ def _answer_source_request(bot, accid, req, node_name: str, now: float) -> str:
             bot, accid, found, scope=database.peer_share_scope_from(settings.get("peer_share_scope")),
             admin_chat=settings.get("admin_chat_id"))
     results = sources.compose(plans, rows, node_name, now, _source_row_interval, fail_votes=SOURCE_LOCAL_FAIL_VOTES,
-                             failed_window=failed_check_window)
+                             failed_window=failed_check_window, vote_seen=_source_vote_seen)
     return sources.ok_response(req.req_id, results, node_name, VERSION, now)
+
+
+def _source_vote_seen(row: dict) -> bool:
+    """Whether this process has run a vote for the monitor's target (a memory lookup). After a restart a monitor in
+    partial outage still carries the votes of the last process until the first grid vote."""
+    return _cross_check_key(row) in _vote_cache
 
 
 def _source_row_interval(row: dict, interval: int, now: float) -> int:

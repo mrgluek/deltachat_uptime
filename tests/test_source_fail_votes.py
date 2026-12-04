@@ -44,6 +44,7 @@ class Base(SourceFixture):
         self.bind_source()
         database.set_peer_share_scope("all")
         self.node = database.get_local_node_name()
+        self.seen = self.enterContext(patch.object(bot, "_source_vote_seen", Mock(return_value=True)))
 
     def result(self, host="relay.example.org", checks=("tcp443",)):
         payload = req_payload([host], checks)
@@ -56,6 +57,7 @@ class Base(SourceFixture):
 
 
 class TestAnswerRules(Base, unittest.TestCase):
+    real_seen = staticmethod(bot._source_vote_seen)
     URL = "relay.example.org:443"
 
     def row(self, **kw):
@@ -77,6 +79,28 @@ class TestAnswerRules(Base, unittest.TestCase):
         res = self.result()
         self.assertEqual((res["verdict"], res["voters"]), ("degraded", 9))
         self.assertEqual(res["checks"][0]["regions"][0][:2], [self.node, "down"])
+
+    def test_after_a_restart_a_partial_outage_has_no_answer_until_a_vote_ran_in_this_process(self):
+        self.row(status="up", alert="degraded", votes=[vote(self.node, "down", local=True)] + peers_up())
+        put_local(self.URL, "down")
+        self.seen.return_value = False   # no vote in memory yet (the real check is a lookup in bot._vote_cache)
+        self.assertEqual((self.result()["verdict"], self.result()["note"]), ("unknown", "no_data"))
+        self.seen.return_value = True
+        self.assertEqual(self.result()["verdict"], "degraded")
+
+    def test_the_restart_guard_is_a_memory_lookup_of_the_targets_vote(self):
+        row = {"type": "tcp", "url": self.URL}
+        real = self.seen._mock_wraps or type(self).real_seen
+        with patch.dict(bot._vote_cache, {}, clear=True):
+            self.assertFalse(real(row))
+            bot._vote_cache[bot._cross_check_key(row)] = object()
+            self.assertTrue(real(row))
+
+    def test_a_row_that_is_up_by_quorum_is_not_held_back_by_the_restart_guard(self):
+        self.row(status="up", alert="up", votes=[masked(self.node)] + peers_up())  # case B: votes are rewritten every failed check
+        put_local(self.URL, "down")
+        self.seen.return_value = False
+        self.assertEqual(self.result()["voters"], 8)
 
     def test_a_healthy_monitor_whose_local_check_succeeded_is_one_local_vote(self):
         self.row(status="up", alert="up", votes=[masked(self.node)] + peers_up())  # old votes from an earlier failure

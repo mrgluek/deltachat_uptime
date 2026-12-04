@@ -6,6 +6,7 @@ asks the source code path (sources.compose with bot._source_row_interval) what i
 Run with REPORT=1 to print the tables."""
 import asyncio
 import collections
+import json
 import os
 import sys
 import time as real_time
@@ -153,14 +154,16 @@ class Sim(unittest.TestCase):
             bot._vote_check.reset(token)
         end = self.clock.now
         self.checks.append((start, end, bool(grid)))
-        self.snapshots.append((end, self.source_row()))
+        row = self.source_row()
+        row["_seen"] = bot._source_vote_seen(row)  # the memory state at that moment, for the answers given until the next check
+        self.snapshots.append((end, row))
 
     # -- what a source gets -------------------------------------------------------------------------------
     def answer(self, row, now):
         req = sources.Request("0" * 16, int(now), int(now) + 60, "cmping", [HOST], ["tcp443"])
         plans, _ = sources.plan_request(req, lambda h: True)
         res = sources.compose(plans, [row], "DE", now, bot._source_row_interval, fail_votes=self.fail_votes,
-                              failed_window=bot.failed_check_window)[0]
+                              failed_window=bot.failed_check_window, vote_seen=lambda r: r.get("_seen", True))[0]
         check = res["checks"][0]
         return res["verdict"], res["voters"], check["age"], [(n, s) for n, s, *_ in check["regions"]]
 
@@ -275,51 +278,113 @@ class TestRelayDiesForEveryone(Sim):
     turns the monitor down (case A: grid step 600 s; case B: lone-failure step 300 s). The death is tried at several
     points of the voting cycle; the worst one is the bound."""
 
-    OFFSETS = range(0, 700, 60)
+    VOTE_WAIT = bot.CROSS_CHECK_BATCH_WINDOW + bot.CROSS_CHECK_BATCH_TIMEOUT + 5  # a vote that is waited for, at most
+    # Case A, worst case: step 2 of the vote cache rounds `anchor + 600` up to a multiple of 600, so once after each
+    # change of decision (the first quarter hour of a partial outage) the gap between two votes is 900 s, not 600 s.
+    A_BOUND = int(1.5 * bot.QUORUM_REVOTE_STEPS[-1] + VOTE_WAIT)
 
-    def dies(self, interval, unstable, step):
+    def dies(self, interval, unstable, warm, offsets):
+        """Death `offset` seconds after `warm` seconds of steady state (warm 0: the relay starts failing for this node
+        at the start, and dies for everyone `offset` seconds later). Returns the worst last up/degraded answer."""
         worst = 0
-        limit = step + sources.failing_limit(interval, bot.failed_check_window("tcp"))
-        for offset in self.OFFSETS:
+        step = 300 if unstable else 600
+        bound = (step + sources.failing_limit(interval, bot.failed_check_window("tcp"))) if unstable else self.A_BOUND
+        for offset in offsets:
             self.tearDown()
             self.setUp()
             self.unstable = unstable
             self.add(interval)
-            self.run_for(2 * 3600 + offset, interval)  # steady state, then a different point of the voting cycle
-            before = self.source_row()
-            self.assertEqual((before["status"], before["alert_state"]), ("up", "up" if unstable else "degraded"))
+            self.run_for(warm + offset, interval)
+            if warm:
+                before = self.source_row()
+                self.assertEqual((before["status"], before["alert_state"]), ("up", "up" if unstable else "degraded"))
             died = self.clock.now
             self.peers_status = "down"
-            self.run_for(limit + 600, interval)
+            self.run_for(bound + 600, interval)
             snaps = [s for s in self.snapshots if s[0] >= died - 3600]
             last_alive = first_down = None
             for t in range(int(died), int(self.clock.now)):
-                row = [snap for ts, snap in snaps if ts <= t][-1]
-                verdict, voters, age, _ = self.answer(row, t)
+                earlier = [snap for ts, snap in snaps if ts <= t]
+                if not earlier:
+                    continue  # no check has run yet
+                verdict, voters, age, _ = self.answer(earlier[-1], t)
                 if verdict in ("up", "degraded"):
                     last_alive = t
                 elif verdict == "down" and first_down is None:
                     first_down = t
-                if t >= died + limit:
+                if t >= died + bound:
                     self.assertEqual(verdict, "down", f"offset {offset}: still {verdict} at {t - died} s")
-            self.assertIsNotNone(first_down)
+            self.assertIsNotNone(first_down, f"offset {offset}: never answered down")
             worst = max(worst, (last_alive or died) - died)
         if REPORT:
-            print("dies", interval, "B" if unstable else "A", "last up/degraded answer at most", worst, "s after the death; bound", limit)
-        self.assertLessEqual(worst, limit)
+            print("dies", interval, "B" if unstable else "A", "warm", warm, "last up/degraded answer at most", worst,
+                  "s after the death; bound", bound)
+        self.assertLessEqual(worst, bound)
         return worst
 
+    STEADY = (2 * 3600, range(0, 700, 60))
+    EARLY = (0, range(0, 1230, 30))  # the first 20 minutes: covers the 120/300/600 s vote steps and their gaps
+
     def test_case_a_60(self):
-        self.dies(60, False, 600)
+        self.dies(60, False, *self.STEADY)
 
     def test_case_a_300(self):
-        self.dies(300, False, 600)
+        self.dies(300, False, *self.STEADY)
 
     def test_case_b_60(self):
-        self.dies(60, True, 300)
+        self.dies(60, True, *self.STEADY)
 
     def test_case_b_300(self):
-        self.dies(300, True, 300)
+        self.dies(300, True, *self.STEADY)
+
+    def test_case_a_60_early_outage(self):
+        self.dies(60, False, *self.EARLY)
+
+    def test_case_a_300_early_outage(self):
+        self.dies(300, False, *self.EARLY)
+
+    def test_case_b_60_early_outage(self):
+        self.dies(60, True, *self.EARLY)
+
+    def test_case_b_300_early_outage(self):
+        self.dies(300, True, *self.EARLY)
+
+
+class TestRestart(Sim):
+    """After a restart a monitor in partial outage still carries the votes of the last process; its fresh last_checked
+    would make them look current. It has no answer until the first vote of the new process has run."""
+
+    def restart(self):
+        bot._vote_cache.clear()
+        bot._lone_failure_backoff.clear()
+        self.bootstrap = None
+        self.clock.now = self.clock.now // 120 * 120 + 20  # the bootstrap vote tick is 100 s after the start
+
+    def test_no_up_or_degraded_answer_from_votes_of_the_last_process(self):
+        for fail_votes, expect_old in ((True, False), (False, True)):
+            with self.subTest(fail_votes=fail_votes):
+                self.tearDown()
+                self.setUp()
+                self.fail_votes = fail_votes
+                self.add(60)
+                self.run_for(2 * 3600, 60)
+                self.peers_status = "down"      # the relay dies while the bot is down
+                self.clock.now += 3600
+                self.restart()
+                first = len(self.snapshots)
+                t0 = self.clock.now
+                self.run_for(600, 60)
+                answers = []
+                snaps = self.snapshots[first:]
+                for t in range(int(t0), int(self.clock.now)):
+                    seen = [snap for ts, snap in snaps if ts <= t]
+                    if seen:
+                        answers.append(self.answer(seen[-1], t)[0])
+                old_votes = [a for a in answers[:100] if a == "degraded"]
+                if REPORT:
+                    print("restart, fail_votes", fail_votes, "degraded answers from old votes in the first 100 s:", len(old_votes))
+                self.assertEqual(bool(old_votes), expect_old)
+                self.assertIn("down", answers)  # the first vote turns it down
 
 
 class TestFreshness(Sim):
@@ -362,16 +427,29 @@ class TestFreshness(Sim):
                     self.assertLessEqual(maxage, sources.failing_limit(60, bot.failed_check_window("tcp")))
 
     def test_a_failing_monitor_whose_checks_stopped_becomes_unknown_after_its_limit(self):
+        """Case B (up/up) retries, so it gets the derived limit; case A (in alert) never retries: 2 * interval + 60."""
         limit = sources.failing_limit(60, bot.failed_check_window("tcp"))
-        for unstable in (False, True):
+        for unstable, wanted in ((False, 180), (True, limit)):
             with self.subTest(case="B" if unstable else "A"):
                 self.tearDown()
                 self.setUp()
                 self.steady(60, unstable, 10)
                 end, row = self.snapshots[-1]
                 last = row["last_checked"]
-                self.assertNotEqual(self.answer(row, last + limit)[0], "unknown")
-                self.assertEqual(self.answer(row, last + limit + 1)[0], "unknown")
+                self.assertNotEqual(self.answer(row, last + wanted)[0], "unknown")
+                self.assertEqual(self.answer(row, last + wanted + 1)[0], "unknown")
+
+    def test_only_a_row_that_retries_gets_the_longer_limit(self):
+        window = bot.failed_check_window("tcp")
+        base = dict(type="tcp", url=URL, status="up", interval=60, maintenance_until=0, last_checked=1000,
+                    local_status="down", local_checked=1000, last_latency_ms=None,
+                    last_votes=json.dumps([{"node": "DE", "status": "down", "local": True}, {"node": "N0", "status": "up"},
+                                           {"node": "N1", "status": "up"}]))
+        for alert, age, usable in (("up", 200, True), ("up", 261, False), ("degraded", 200, False), ("degraded", 180, True)):
+            with self.subTest(alert=alert, age=age):
+                row = dict(base, alert_state=alert)
+                why = sources._usable_row(row, 1000 + age, None, window and bot.failed_check_window)
+                self.assertEqual(why is None, usable)
 
     def test_a_healthy_60_s_monitor_is_unknown_after_180_s(self):
         self.steady(60, False, 10, local_up=True)

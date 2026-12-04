@@ -26,6 +26,8 @@ class VerdictBase(SourceFixture):
         self.bind_source()
         database.set_peer_share_scope("all")
         self.node = database.get_local_node_name()
+        # these tests compose answers from stored rows; the guard for a restart has its own tests
+        self.enterContext(patch.object(bot, "_source_vote_seen", Mock(return_value=True)))
         # nothing may probe or mail a peer while a source is answered
         self.probes = [self.enterContext(patch.object(bot, name, Mock(side_effect=AssertionError(name))))
                        for name in ("run_single_check", "_flush_cross_checks", "peer_send",

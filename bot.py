@@ -86,7 +86,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -752,6 +752,15 @@ DEGRADED_NOTIFY_WINDOW = 10.0         # seconds to collect DEGRADED changes of a
 VOTE_CACHE_MAX_ENTRIES = 20_000
 _vote_cache = collections.OrderedDict()  # cross-check key -> _CachedVote
 _alert_streaks = {}       # resource id -> (candidate alert state, consecutive votes for it)
+# A target that fails only on this node while the quorum keeps overruling it (UP) is not in alert, so every
+# failed check used to start a fresh vote to all peers (a node with a blocked source address asked about 21
+# targets every 3 minutes, 5 mails each, for a day). Its last overruling answers are reused for the first step
+# after a vote, then for the second: this long after the vote, the next failed check asks again. The second
+# step is kept while the target stays overruled. A real outage that begins meanwhile waits at most one step
+# (300 s) for its vote on top of the next failed check; a local success, a different decision, or a change of
+# who votes (quorum_generation) forgets the back-off.
+LONE_FAILURE_REVOTE_STEPS = (QUORUM_REVOTE_INTERVAL, 300)
+_lone_failure_backoff = {}  # cross-check key -> _LoneFailure; one entry per failing target, pruned with the monitor list
 _degraded_notify_queue = {}  # chat id -> list of ("start" | "end", resource, votes, started_at)
 _degraded_flush_task = None
 # A peer reporting a target DOWN in its telemetry while this node sees it UP: the target's next
@@ -5486,6 +5495,47 @@ async def check_network_probe(target, semaphore, session=None):
         return await run_single_check(target, session=session)
 
 
+@dataclass
+class _LoneFailure:
+    at: float          # time.monotonic() of the vote whose answers are reused
+    step: int          # index in LONE_FAILURE_REVOTE_STEPS: how long they are reused
+    generation: int    # database.quorum_generation of that vote
+    results: list
+
+    @property
+    def window(self):
+        return LONE_FAILURE_REVOTE_STEPS[min(self.step, len(LONE_FAILURE_REVOTE_STEPS) - 1)]
+
+
+def _lone_failure_results(key) -> list | None:
+    """The peers' answers of the last vote when this node's failure of the target was overruled and
+    the next vote is not due yet; None means: vote now."""
+    entry = _lone_failure_backoff.get(key)
+    if entry is None:
+        return None
+    if entry.generation != database.quorum_generation or time.monotonic() - entry.at >= entry.window:
+        return None
+    return entry.results
+
+
+def _note_lone_failure(key, overruled: bool, results: list) -> None:
+    """After a fresh vote: remember it when the failure was overruled (one step longer each time), else forget."""
+    if not overruled:
+        _lone_failure_backoff.pop(key, None)
+        return
+    previous = _lone_failure_backoff.get(key)
+    step = min(previous.step + 1, len(LONE_FAILURE_REVOTE_STEPS) - 1) if previous else 0
+    _lone_failure_backoff[key] = _LoneFailure(time.monotonic(), step, database.quorum_generation, results)
+
+
+def prune_lone_failure_backoff(resources) -> None:
+    """Forget the targets that are no longer monitored."""
+    if _lone_failure_backoff:
+        live = {_cross_check_key(r) for r in resources}
+        for key in [k for k in _lone_failure_backoff if k not in live]:
+            del _lone_failure_backoff[key]
+
+
 def _resource_in_alert(resource):
     return resource["status"] == "down" or resource.get("alert_state") in ("degraded", "down")
 
@@ -5580,8 +5630,13 @@ async def check_group_task(group, semaphore, session=None):
     newly_failing = not is_up and any(not _resource_in_alert(r) for r in group)
     peer_results = None
     quorum_waiting = False
+    reused = False
+    if is_up:
+        _lone_failure_backoff.pop(vote_key, None)
     try:
-        if newly_failing and await _peer_cross_check_allowed(group):
+        if newly_failing and not _vote_check.get() and (peer_results := _lone_failure_results(vote_key)) is not None:
+            reused = True  # still overruled and the next vote is not due: same answers, no mails
+        elif newly_failing and await _peer_cross_check_allowed(group):
             peer_results = await collect_peer_votes(rep, is_up, fresh=True)
         elif quorum_group and (not is_up or any(r.get("alert_state") in ("degraded", "down") for r in quorum_group)):
             peer_results = await collect_peer_votes(rep, is_up, periodic=True)
@@ -5654,6 +5709,11 @@ async def check_group_task(group, semaphore, session=None):
             r["alert_state"] = "up" if is_up else "down"
         outcomes[r["id"]] = (bool(is_up), local_error_msg)
 
+    if newly_failing and not reused and peer_results is not None:
+        _note_lone_failure(vote_key, bool(quorum_group and votes is not None and not quorum_waiting
+                                          and decide_quorum(votes) == "up"
+                                          and all(outcomes[r["id"]][0] and r.get("alert_state") == "up"
+                                                  for r in quorum_group)), peer_results)
     cached = _vote_cache.get(vote_key)
     if quorum_group and votes is not None and cached and cached.results is peer_results:
         decision = decide_quorum(votes)
@@ -6390,6 +6450,7 @@ async def monitoring_scheduler_loop():
                 if cache["resources"] is None or now - cache["resources_ts"] >= cache["ttl"]:
                     cache["resources"] = await asyncio.to_thread(database.get_all_resources)
                     cache["resources_ts"] = now
+                    prune_lone_failure_backoff(cache["resources"])
                 if cache["probe_targets"] is None or now - cache["probe_targets_ts"] >= cache["ttl"]:
                     cache["probe_targets"] = await asyncio.to_thread(database.get_active_probe_targets)
                     cache["probe_targets_ts"] = now

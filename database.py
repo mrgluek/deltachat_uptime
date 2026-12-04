@@ -2583,7 +2583,7 @@ def get_source_monitors(urls, config_keys=()) -> tuple[list[dict], dict]:
             marks = ",".join("?" * len(chunk))
             rows.extend(dict(r) for r in conn.execute(
                 "SELECT id, dc_chat_id, url, type, status, alert_state, last_checked, interval, maintenance_until, "
-                f"last_latency_ms, last_votes FROM resources WHERE lower(url) IN ({marks})", chunk))
+                f"last_latency_ms, last_changed, last_votes FROM resources WHERE lower(url) IN ({marks})", chunk))
     finally:
         conn.close()
     return rows, configs

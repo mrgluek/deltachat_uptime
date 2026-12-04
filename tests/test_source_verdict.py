@@ -72,10 +72,17 @@ class TestMapping(VerdictBase, unittest.TestCase):
         out = self.result("r.example.org", ("imaps993", "smtps465", "tcp443"))
         self.assertEqual((out["verdict"], out["basis"], out["note"]), ("unknown", "none", "no_data"))
 
-    def test_the_freshest_of_several_monitors_with_the_same_target_answers(self):
-        put_monitor(5, "r.example.org:993", "tcp", alert="down", status="down", age=50, votes=[vote(self.node, "down")])
+    def test_of_several_monitors_with_the_same_target_the_worst_answers_and_the_freshest_gives_the_age(self):
+        put_monitor(5, "r.example.org:993", "tcp", alert="down", status="down", age=50,
+                    votes=[vote(self.node, "down", local=True), vote("Node-RU", "down")])
         put_monitor(6, "r.example.org:993", "tcp", alert="up", status="up", age=5)
-        self.assertEqual(self.result("r.example.org", ("imaps993",))["verdict"], "up")
+        res = self.result("r.example.org", ("imaps993",))
+        self.assertEqual((res["verdict"], res["voters"]), ("down", 2))
+        self.assertEqual(res["checks"][0]["regions"][1][0], "Node-RU")
+        self.assertTrue(5 <= res["age"] <= 7)
+        put_monitor(7, "s.example.org:993", "tcp", alert="degraded", status="up", age=5, votes=[vote("A", "degraded")])
+        put_monitor(8, "s.example.org:993", "tcp", alert="up", status="up", age=1)
+        self.assertEqual(self.result("s.example.org", ("imaps993",))["verdict"], "degraded")
 
 
 class TestVerdicts(VerdictBase, unittest.TestCase):
@@ -176,7 +183,7 @@ class TestScopeAndRefusals(VerdictBase, unittest.TestCase):
         self.assertEqual(len(resp["results"]), len(hosts) + 2)
         for res in resp["results"]:
             self.assertEqual((res["verdict"], res["basis"], res["note"], res["checks"]), ("refused", "none", "bad_target", []))
-        self.assertEqual([r["host"] for r in resp["results"][:len(hosts)]], hosts)
+        self.assertEqual([r["host"] for r in resp["results"][:len(hosts)]], [sources.plain(h, 253) for h in hosts])
 
     def test_results_keep_order_and_echo_for_a_mix_of_good_and_bad_hosts(self):
         put_monitor(5, "good.example.org:993", "tcp")
@@ -189,7 +196,7 @@ class TestScopeAndRefusals(VerdictBase, unittest.TestCase):
         put_monitor(5, "r.example.org:993", "tcp")
         res = self.result("r.example.org", ("imaps993", "ping22", "tcp9999"))
         self.assertEqual(res["note"], "unsupported_check")
-        self.assertEqual([c["verdict"] for c in res["checks"]], ["up", "unknown", "unknown"])
+        self.assertEqual([(c["id"], c["verdict"]) for c in res["checks"]], [("imaps993", "up")])  # never echoed
         self.assertEqual(res["verdict"], "up")
 
     def test_crosscheck_true_and_local_are_ignored_and_nothing_is_probed(self):

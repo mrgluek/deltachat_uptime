@@ -37,9 +37,11 @@ STALE_REPLY_INTERVAL = 600
 SEEN_TTL = 600                    # req_id memory; covers the 120 s deadline plus mail delay
 SEEN_MAX = 32                     # cached answers kept (each up to 128 KB)
 REPLAY_GAP = 5.0                  # a cached answer is re-sent at most every 5 s ...
-REPLAYS_PER_MINUTE = 6            # ... and 6 times a minute
+REPLAYS_PER_MINUTE = 6            # ... and, over all request ids of a source, 6 a minute
 FRAMES_PER_MINUTE = 30            # per source chat, before anything is verified
-HELLO_VERIFICATIONS_PER_MINUTE = 10  # frames from chats that are no source yet, in total
+HELLO_VERIFICATIONS_PER_MINUTE = 30  # key lookups for chats that are no source yet, in total
+UNBOUND_FRAMES_PER_MINUTE = 6     # per chat that is no source
+REPLAYS_PER_HOUR = 20             # per source over all request ids
 STATE_MAX_KEYS = 256
 
 _HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -72,9 +74,9 @@ def has_marker(text) -> bool:
 
 
 def frame_kind(text) -> str | None:
-    """The kind of the first `[UPTIME_SRC_<KIND>]` start tag, or None. A message with one is a source frame
-    (valid or not) and is never answered with the help text."""
-    match = _FRAME_START.search(text) if isinstance(text, str) else None
+    """The kind of a `[UPTIME_SRC_<KIND>]` start tag at the very START of the text, or None. Text that only
+    contains the marker (an error string or a URL inside a peer frame) is not a source frame."""
+    match = _FRAME_START.match(text) if isinstance(text, str) else None
     return match.group(1) if match else None
 
 
@@ -174,9 +176,14 @@ def plan_request(req: Request, safe) -> tuple[list[dict], set]:
     fails the format or that test is refused and costs nothing further. No I/O."""
     plans, urls = [], set()
     for host in req.hosts:
-        plan = {"host": host, "refused": not (valid_host(host) and safe(host)), "checks": []}
-        if not plan["refused"]:
+        refused = not (valid_host(host) and safe(host))
+        # what is echoed for a refused host is plain text of at most 253 characters
+        plan = {"host": plain(host, 253) if refused else host, "refused": refused, "checks": [],
+                "unsupported": any(c not in CHECKS for c in req.checks)}
+        if not refused:
             for check_id in req.checks:
+                if check_id not in CHECKS:
+                    continue  # never echoed: the note says it
                 candidates = [(t, tpl.format(h=host)) for t, tpl in CHECKS.get(check_id, ())]
                 plan["checks"].append((check_id, candidates))
                 urls.update(u for _, u in candidates)
@@ -198,7 +205,7 @@ def _regions(votes, limit=MAX_REGIONS) -> list:
     return out
 
 
-def _usable_row(row: dict, now: float) -> str | None:
+def _usable_row(row: dict, now: float, interval_of=None) -> str | None:
     """None when the monitor can answer, else why not: "maintenance" or "stale" (also unchecked, paused)."""
     if (row.get("maintenance_until") or 0) > now:
         return "maintenance"
@@ -206,6 +213,8 @@ def _usable_row(row: dict, now: float) -> str | None:
     if not isinstance(last, int) or row.get("status") in (None, "paused", "unknown"):
         return "stale"
     interval = row.get("interval") if isinstance(row.get("interval"), int) and row["interval"] > 0 else 60
+    if interval_of is not None:
+        interval = interval_of(row, interval, now)  # the down backoff: a relay down for days is checked less often
     return "stale" if now - last > 2 * interval + 60 else None
 
 
@@ -237,13 +246,23 @@ def monitor_answer(row: dict, node_name: str, now: float) -> dict:
             "voters": 1 if local_only else voters}
 
 
-def _freshest(rows: list):
-    return max(rows, key=lambda r: r.get("last_checked") or 0)
+def _alert_rank(row: dict) -> int:
+    return {"down": 2, "degraded": 1}.get(row.get("alert_state") or "up", 0)
 
 
-def compose(plans: list[dict], rows: list[dict], node_name: str, now: float) -> list[dict]:
+def _pick(rows: list, node_name: str, now: float) -> dict:
+    """Several usable monitors of one target: the worst alert_state answers (down > degraded > up), the
+    freshest of those if they tie; the age is the freshest data there is."""
+    worst = max(rows, key=lambda r: (_alert_rank(r), r.get("last_checked") or 0))
+    answer = monitor_answer(worst, node_name, now)
+    answer["age"] = max(0, int(now - max(r["last_checked"] for r in rows)))
+    return answer
+
+
+def compose(plans: list[dict], rows: list[dict], node_name: str, now: float, interval_of=None) -> list[dict]:
     """One result per planned host, in order. `rows` are the monitors read in one query, already
-    reduced to the share scope. Pure: no query per host or per check."""
+    reduced to the share scope. Pure: no query per host or per check. `interval_of(row, interval, now)`
+    gives the interval a monitor is really checked at (the down backoff)."""
     by_target = collections.defaultdict(list)
     for row in rows:
         by_target[(row.get("type"), str(row.get("url") or "").lower())].append(row)
@@ -260,12 +279,12 @@ def compose(plans: list[dict], rows: list[dict], node_name: str, now: float) -> 
             for mtype, url in candidates:
                 usable = []
                 for row in by_target.get((mtype, url.lower()), ()):
-                    why = _usable_row(row, now)
+                    why = _usable_row(row, now, interval_of)
                     maintenance = maintenance or why == "maintenance"
                     if why is None:
                         usable.append(row)
                 if usable:
-                    answer = monitor_answer(_freshest(usable), node_name, now)
+                    answer = _pick(usable, node_name, now)
                     break
             if answer is None:
                 checks.append({"id": check_id, "verdict": "unknown", "basis": "none", "age": 0, "regions": []})
@@ -277,17 +296,12 @@ def compose(plans: list[dict], rows: list[dict], node_name: str, now: float) -> 
         result = {"host": host, "verdict": verdict, "basis": "monitor" if answered else "none",
                   "voters": max((a["voters"] for a in answered if a["verdict"] == verdict), default=0),
                   "age": max((a["age"] for a in answered), default=0), "checks": checks}
-        unsupported = any(not CHECKS.get(c) for c in req_checks(plan))
-        if unsupported:
+        if plan["unsupported"]:
             result["note"] = "unsupported_check"
         elif not answered:
             result["note"] = "maintenance" if maintenance else "no_data"
         results.append(result)
     return results
-
-
-def req_checks(plan: dict) -> list:
-    return [c for c, _ in plan["checks"]]
 
 
 def ok_response(req_id: str, results: list, node_name: str, version: str, now: float) -> str:
@@ -333,41 +347,47 @@ class SourceLimiter:
         self.requests = {}      # fp -> deque of accepted request times
         self.limited = {}       # fp -> deque of "rate_limited" reply times
         self.stale_at = {}      # fp -> when the last "stale" reply went out
+        self.replays = {}       # fp -> times of re-sent answers (all request ids together)
         self.acked = {}         # fp -> when a repeated HELLO was last answered
         self.last_request = {}  # fp -> wall time of the last accepted request
-        self.seen = collections.OrderedDict()  # (fp, req_id) -> [accepted_at, response text | None, last_replay, replays]
+        self.seen = collections.OrderedDict()  # (fp, req_id) -> [accepted_at, response text | None, last_replay]
         self.frames = collections.OrderedDict()  # chat_id -> deque of frame times
         self.hellos = collections.deque()  # times of frames from chats that are not sources
         self.warned = {}        # key -> when it was last logged
 
     def forget(self, fp: str):
         with self.lock:
-            for table in (self.requests, self.limited, self.stale_at, self.acked, self.last_request):
+            for table in (self.requests, self.limited, self.stale_at, self.acked, self.last_request, self.replays):
                 table.pop(fp, None)
             for key in [k for k in self.seen if k[0] == fp]:
                 del self.seen[key]
 
-    def allow_frame(self, chat_id: int, bound: bool) -> bool:
-        """Flood guard before any RPC: per source chat, and in total for chats that are not sources."""
+    def allow_chat(self, chat_id: int, limit: int = FRAMES_PER_MINUTE) -> bool:
+        """Per-chat flood guard, before any RPC. A chat that is no source gets a smaller budget."""
         with self.lock:
             now = self.clock()
-            if not bound:
-                while self.hellos and self.hellos[0] <= now - 60:
-                    self.hellos.popleft()
-                if len(self.hellos) >= HELLO_VERIFICATIONS_PER_MINUTE:
-                    return False
-                self.hellos.append(now)
-                return True
             times = self.frames.pop(chat_id, collections.deque())
             while times and times[0] <= now - 60:
                 times.popleft()
-            ok = len(times) < FRAMES_PER_MINUTE
+            ok = len(times) < limit
             if ok:
                 times.append(now)
             self.frames[chat_id] = times
             while len(self.frames) > STATE_MAX_KEYS:
                 self.frames.popitem(last=False)
             return ok
+
+    def allow_unbound(self) -> bool:
+        """The global budget for key lookups of chats that are no source yet. Taken only by frames that are
+        encrypted, in a 1:1 chat and inside their own chat budget, so junk cannot use it up cheaply."""
+        with self.lock:
+            now = self.clock()
+            while self.hellos and self.hellos[0] <= now - 60:
+                self.hellos.popleft()
+            if len(self.hellos) >= HELLO_VERIFICATIONS_PER_MINUTE:
+                return False
+            self.hellos.append(now)
+            return True
 
     def warn_once(self, key, interval=600) -> bool:
         """True the first time per `interval`, for log lines about senders that cannot be answered."""
@@ -391,8 +411,8 @@ class SourceLimiter:
 
     def replay(self, fp: str, req_id: str):
         """None for a request id not seen; else ("drop", None) or ("resend", text): an id seen in the
-        last SEEN_TTL does no new work, and its cached answer goes out at most every REPLAY_GAP seconds
-        and REPLAYS_PER_MINUTE times a minute."""
+        last SEEN_TTL does no new work, and its cached answer goes out at most every REPLAY_GAP seconds;
+        a source has one budget for all its ids: REPLAYS_PER_MINUTE a minute and REPLAYS_PER_HOUR an hour."""
         with self.lock:
             now = self.clock()
             self._trim_seen(now)
@@ -401,12 +421,13 @@ class SourceLimiter:
                 return None
             if entry[1] is None or now - entry[2] < REPLAY_GAP:
                 return "drop", None
-            if now - entry[4] >= 60:
-                entry[3], entry[4] = 0, now
-            if entry[3] >= REPLAYS_PER_MINUTE:
+            times = self.replays.setdefault(fp, collections.deque())
+            while times and times[0] <= now - 3600:
+                times.popleft()
+            if len(times) >= REPLAYS_PER_HOUR or sum(1 for t in times if t > now - 60) >= REPLAYS_PER_MINUTE:
                 return "drop", None
+            times.append(now)
             entry[2] = now
-            entry[3] += 1
             return "resend", entry[1]
 
     def admit(self, fp: str):
@@ -439,7 +460,7 @@ class SourceLimiter:
         with self.lock:
             now = self.clock()
             self._trim_seen(now)
-            self.seen[(fp, req_id)] = [now, text, now, 0, now]
+            self.seen[(fp, req_id)] = [now, text, now]
             self.seen.move_to_end((fp, req_id))
             self._trim_seen(now)
 

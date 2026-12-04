@@ -12,6 +12,7 @@ Network and peer mail are patched to fail the run if reached. The numbers go int
 import argparse
 import contextlib
 import json
+import logging
 import os
 import statistics
 import sys
@@ -54,7 +55,7 @@ class Core:
 
     def get_basic_chat_info(self, accid, chat_id):
         self.calls.append("get_basic_chat_info")
-        return {"name": "c", "chat_type": "Single" if chat_id == 7 else "Group"}
+        return {"name": "c", "chat_type": "Single" if chat_id in (7, 600) else "Group"}
 
     def get_chat_contacts(self, accid, chat_id):
         self.calls.append("get_chat_contacts")
@@ -150,6 +151,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=200)
     args = parser.parse_args()
+    logging.disable(logging.WARNING)
     results = []
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         database.close_db()
@@ -217,6 +219,21 @@ def main():
             row = measure("one 50-host x 3-check request (warm membership cache)", warm, args.runs)
             row["sends"] = len(sent) // max(1, args.runs)
             results.append(row)
+        # a verified peer's batch answer whose error text carries the source marker (the handler is counted, not run)
+        database.add_or_update_peer("b@example.org", "Peer-B", 600, int(time.time()), fingerprint=SRC_FP)
+        peer_text = ("[UPTIME_PEER_CHECK_BATCH_RESP]\n" + json.dumps({"req_id": "r" * 16, "results": [
+            {"status": "down", "error_msg": "SMTP: greeting 554 [UPTIME_SRC_X] go away"}]}) + "\n[/UPTIME_PEER_CHECK_BATCH_RESP]")
+        handled = []
+        stack.enter_context(patch.object(bot, "handle_peer_check_batch_resp", lambda *a, **k: handled.append(1)))
+
+        def peer_frame(i):
+            bot.on_new_message(client, 1, event(peer_text, 600, from_id=42, is_bot=True))
+        peer_frame.core = core
+        peer_frame(0)
+        handled.clear()
+        row = measure("peer CHECK_BATCH_RESP frame (marker in the error text)", peer_frame, args.runs)
+        row["handled_per_run"] = len(handled) / args.runs
+        results.append(row)
     print(json.dumps({"version": bot.VERSION, "monitors": 1000, "peers": 8, "runs": args.runs, "results": results}, indent=2))
 
 

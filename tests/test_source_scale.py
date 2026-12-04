@@ -243,7 +243,7 @@ class TestLimitsAtScale(ScaleBase, unittest.TestCase):
         self.assertLessEqual(len(limiter.seen), sources.SEEN_MAX)
         self.assertLessEqual(len(limiter.requests[SRC_FP]), sources.REQUESTS_PER_HOUR)
         for chat in range(2000):
-            limiter.allow_frame(chat, bound=True)
+            limiter.allow_chat(chat)
         self.assertLessEqual(len(limiter.frames), sources.STATE_MAX_KEYS)
 
 

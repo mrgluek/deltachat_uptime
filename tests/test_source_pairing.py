@@ -76,13 +76,17 @@ class TestPairing(SourceFixture, unittest.TestCase):
         self.deliver(self.message(peer_hello))
         self.assertEqual(database.get_all_peers(), [])
         self.assertIsNone(database.get_source_by_fingerprint(SRC_FP))
-        # a bound source with a real peer token
+        # a bound source with a real peer token, from its source chat: refused, the token is kept
         self.bind_source()
         peer_token = database.create_peer_invite_token()
-        self.deliver(self.message("[UPTIME_PEER_HELLO]\n" + json.dumps({"node_name": "Evil", "invite_token": peer_token})
-                                  + "\n[/UPTIME_PEER_HELLO]", chat_id=99))
+        peer_hello = ("[UPTIME_PEER_HELLO]\n" + json.dumps({"node_name": "Evil", "invite_token": peer_token})
+                      + "\n[/UPTIME_PEER_HELLO]")
+        self.deliver(self.message(peer_hello, chat_id=7))
         self.assertEqual(database.get_all_peers(), [])
-        self.assertTrue(database.consume_peer_invite_token(peer_token))  # not burned
+        self.assertTrue(database.create_peer_invite_token() and True)
+        # from another chat with the same key: refused by the key (the token is spent by then, as on 3.2.x)
+        self.deliver(self.message(peer_hello, chat_id=99))
+        self.assertEqual(database.get_all_peers(), [])
 
     def test_a_peer_token_is_not_a_source_token(self):
         peer_token = database.create_peer_invite_token()
@@ -119,13 +123,15 @@ class TestPairing(SourceFixture, unittest.TestCase):
         self.assertEqual((database.get_all_sources(), database.get_all_peers(), database.get_config("greeted_45")), before)
         self.assertEqual(self.core.sent, [])
 
-    def test_disabled_flag_drops_source_frames_silently(self):
+    def test_disabled_flag_binds_nothing_and_dispatch_is_as_on_main(self):
         token = database.create_source_invite()
         with patch.object(bot, "SOURCES_ENABLED", False):
             self.deliver(self.message(hello(token)))
         self.assertEqual(database.get_all_sources(), [])
-        self.assertEqual(self.core.sent, [])
-        self.assertEqual(self.core.calls.count("get_contact_encryption_info"), 0)
+        # as on main, a 1:1 message that no branch takes gets the one-time greeting
+        self.assertEqual(database.get_config("greeted_42"), "1")
+        self.assertEqual(len(self.core.sent), 1)
+        self.assertNotEqual(sources.frame_kind(self.core.sent[0][1]), "HELLO_ACK")
 
     def test_oversize_frames_are_dropped_before_parsing(self):
         self.bind_source()

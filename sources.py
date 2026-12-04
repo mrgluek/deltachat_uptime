@@ -213,8 +213,11 @@ def _usable_row(row: dict, now: float, interval_of=None) -> str | None:
     if not isinstance(last, int) or row.get("status") in (None, "paused", "unknown"):
         return "stale"
     interval = row.get("interval") if isinstance(row.get("interval"), int) and row["interval"] > 0 else 60
-    if interval_of is not None:
-        interval = interval_of(row, interval, now)  # the down backoff: a relay down for days is checked less often
+    if interval_of is not None and (row.get("alert_state") or "up") == "down":
+        # The down backoff, for a monitor that is down by quorum: a stale "down" is fail-safe. Never for "up" or
+        # "degraded": a relay that is only locally down for days is checked less often, and its old "up by
+        # quorum" must not stand in for a fresh one.
+        interval = interval_of(row, interval, now)
     return "stale" if now - last > 2 * interval + 60 else None
 
 
@@ -252,11 +255,9 @@ def _alert_rank(row: dict) -> int:
 
 def _pick(rows: list, node_name: str, now: float) -> dict:
     """Several usable monitors of one target: the worst alert_state answers (down > degraded > up), the
-    freshest of those if they tie; the age is the freshest data there is."""
+    freshest of those if they tie; the age is that row's own."""
     worst = max(rows, key=lambda r: (_alert_rank(r), r.get("last_checked") or 0))
-    answer = monitor_answer(worst, node_name, now)
-    answer["age"] = max(0, int(now - max(r["last_checked"] for r in rows)))
-    return answer
+    return monitor_answer(worst, node_name, now)
 
 
 def compose(plans: list[dict], rows: list[dict], node_name: str, now: float, interval_of=None) -> list[dict]:

@@ -79,7 +79,7 @@ class TestMapping(VerdictBase, unittest.TestCase):
         res = self.result("r.example.org", ("imaps993",))
         self.assertEqual((res["verdict"], res["voters"]), ("down", 2))
         self.assertEqual(res["checks"][0]["regions"][1][0], "Node-RU")
-        self.assertTrue(5 <= res["age"] <= 7)
+        self.assertTrue(50 <= res["age"] <= 52)  # the age of the row that gives the verdict, not the freshest
         put_monitor(7, "s.example.org:993", "tcp", alert="degraded", status="up", age=5, votes=[vote("A", "degraded")])
         put_monitor(8, "s.example.org:993", "tcp", alert="up", status="up", age=1)
         self.assertEqual(self.result("s.example.org", ("imaps993",))["verdict"], "degraded")

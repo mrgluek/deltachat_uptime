@@ -138,6 +138,16 @@ class TestF3PairingIsNotStarved(SourceFixture, unittest.TestCase):
         self.deliver(self.message(source_text("HELLO", {"v": 1, "token": token, "name": "Bouncer", "caps": ["verdict1"]})))
         self.assertEqual([s["fingerprint"] for s in database.get_all_sources()], [SRC_FP])
 
+    def test_thirty_encrypted_stranger_chats_in_one_minute_do_delay_a_pairing(self):
+        """Documented behaviour: the global budget of 30 key lookups a minute is used up by 30 encrypted 1:1 chats."""
+        for i in range(sources.HELLO_VERIFICATIONS_PER_MINUTE):
+            self.core.add_contact(600 + i, f"s{i}@example.org", f"{i + 1:040X}")
+            self.deliver(self.message(source_text("HELLO", {"v": 1, "token": "junk"}), from_id=600 + i, chat_id=700 + i))
+        token = database.create_source_invite()
+        self.deliver(self.message(source_text("HELLO", {"v": 1, "token": token, "name": "Bouncer"})))
+        self.assertEqual(database.get_all_sources(), [])  # delayed: the token is still good a minute later
+        self.assertEqual(database.bind_source_with_token(token, SRC_FP, "b@example.org", "B", 7), "ok")
+
     def test_one_stranger_chat_has_its_own_small_budget_before_any_core_call(self):
         self.core.add_contact(201, "s@example.org", OTHER_FP)
         for _ in range(sources.UNBOUND_FRAMES_PER_MINUTE):
@@ -223,6 +233,38 @@ class TestF6DownBackoff(SourceFixture, unittest.TestCase):
                 conn.execute("UPDATE resources SET last_checked = ? WHERE url = ?", (now - 2 * every - 120, url))
             self.deliver(self.message(source_text("VERDICT_REQ", req_payload([url.split(":")[0]], ["imaps993"]))))
             self.assertEqual(self.responses()[-1]["results"][0]["note"], "no_data")
+
+
+class TestN1BackoffOnlyForDown(SourceFixture, unittest.TestCase):
+    def setUp(self):
+        self.setup_sources()
+        self.bind_source()
+        database.set_peer_share_scope("all")
+
+    def row(self, url, alert, status="down", age=7000, down_days=20):
+        now = int(time.time())
+        with database._writer_transaction() as conn:
+            conn.execute(
+                "INSERT INTO resources (dc_chat_id, name, url, type, interval, status, last_checked, alert_state, "
+                "last_votes, maintenance_until, last_changed) VALUES (5,?,?,?,60,?,?,?,?,0,?)",
+                (url, url, "tcp", status, now - age, alert, json.dumps([vote("A", "up"), vote("B", "up")]),
+                 now - down_days * 86400))
+
+    def answer(self, host):
+        self.deliver(self.message(source_text("VERDICT_REQ", req_payload([host], ["imaps993"]))))
+        return self.responses()[-1]["results"][0]
+
+    def test_locally_down_for_days_but_up_or_degraded_by_quorum_is_unknown_when_the_data_is_old(self):
+        for alert in ("up", "degraded"):
+            self.row(f"{alert}.example.org:993", alert)
+            res = self.answer(f"{alert}.example.org")
+            self.assertEqual((res["verdict"], res["basis"], res["note"]), ("unknown", "none", "no_data"), alert)
+
+    def test_the_same_rows_answer_while_fresh_and_a_stale_down_still_answers_down(self):
+        self.row("fresh.example.org:993", "up", age=100)
+        self.assertEqual(self.answer("fresh.example.org")["verdict"], "up")
+        self.row("gone.example.org:993", "down", age=7000)  # backoff 900 s after 20 days: 7000 s is within 2 h
+        self.assertEqual(self.answer("gone.example.org")["verdict"], "down")
 
 
 class TestF8AckGap(SourceFixture, unittest.TestCase):

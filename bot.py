@@ -758,7 +758,7 @@ _alert_streaks = {}       # resource id -> (candidate alert state, consecutive v
 # after a vote, then for the second: this long after the vote, the next failed check asks again. The second
 # step is kept while the target stays overruled. A real outage that begins meanwhile waits at most one step
 # (300 s) for its vote on top of the next failed check; a local success, a different decision, or a change of
-# who votes (quorum_generation) forgets the back-off.
+# who votes (quorum_generation) or a peer's DOWN report for the target after the vote forgets the back-off.
 LONE_FAILURE_REVOTE_STEPS = (QUORUM_REVOTE_INTERVAL, 300)
 _lone_failure_backoff = {}  # cross-check key -> _LoneFailure; one entry per failing target, pruned with the monitor list
 _degraded_notify_queue = {}  # chat id -> list of ("start" | "end", resource, votes, started_at)
@@ -5507,11 +5507,15 @@ class _LoneFailure:
         return LONE_FAILURE_REVOTE_STEPS[min(self.step, len(LONE_FAILURE_REVOTE_STEPS) - 1)]
 
 
-def _lone_failure_results(key) -> list | None:
+def _lone_failure_results(key, url) -> list | None:
     """The peers' answers of the last vote when this node's failure of the target was overruled and
-    the next vote is not due yet; None means: vote now."""
+    the next vote is not due yet; None means: vote now. A peer's DOWN report for the target that came
+    after that vote (_peer_suspects, set by the telemetry) ends the back-off: the peers may have changed."""
     entry = _lone_failure_backoff.get(key)
     if entry is None:
+        return None
+    suspect = _peer_suspects.get(url)
+    if suspect is not None and suspect[0] > entry.at:
         return None
     if entry.generation != database.quorum_generation or time.monotonic() - entry.at >= entry.window:
         return None
@@ -5634,7 +5638,7 @@ async def check_group_task(group, semaphore, session=None):
     if is_up:
         _lone_failure_backoff.pop(vote_key, None)
     try:
-        if newly_failing and not _vote_check.get() and (peer_results := _lone_failure_results(vote_key)) is not None:
+        if newly_failing and not _vote_check.get() and (peer_results := _lone_failure_results(vote_key, rep["url"])) is not None:
             reused = True  # still overruled and the next vote is not due: same answers, no mails
         elif newly_failing and await _peer_cross_check_allowed(group):
             peer_results = await collect_peer_votes(rep, is_up, fresh=True)

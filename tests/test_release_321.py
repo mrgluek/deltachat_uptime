@@ -165,9 +165,35 @@ class TestLoneFailureBackoff(Base):
                 break
             self.clock.now += CYCLE
         self.assertIsNotNone(delay)
-        # Without the back-off the first failed check after the outage (CYCLE away) decides; with it, at most one step more
+        # No peer report: without the back-off the first failed check after the outage (CYCLE away) decides;
+        # with it at most one step more (300 s plus one cycle in all)
         self.assertLessEqual(delay, CYCLE + bot.LONE_FAILURE_REVOTE_STEPS[-1])
         self.assertLessEqual(bot.LONE_FAILURE_REVOTE_STEPS[-1], 300)
+
+    def peer_reports_down(self, url):
+        now = int(self.clock.now)
+        return bot.note_peer_reported_down(NODES[0], [{"url": url, "status": "down", "last_checked": now,
+                                                       "received_at": now}])
+
+    def test_peer_down_report_ends_the_backoff_at_once(self):
+        self.run_checks(3)             # votes at 0 and 175; the check at 350 reuses the answers
+        self.assertEqual(len(self.asks), 2)
+        self.clock.now -= CYCLE - 5    # the peers fail, their report arrives 5 s after the reusing check
+        self.peers_status = "down"
+        self.assertEqual(self.peer_reports_down(self.url), 1)
+        self.clock.now += CYCLE - 5    # the next failed check, one cycle after the one that reused
+        self.check(self.url)
+        # No later than 3.1.2, which decided at this same check, plus the telemetry lag (the report came before it)
+        self.assertEqual(len(self.asks), 3)
+        self.assertEqual(self.asks[-1][0], self.clock.now)
+        self.assertEqual(self.state(self.url)[0], "down")
+
+    def test_a_report_older_than_the_vote_does_not_end_the_backoff(self):
+        self.run_checks(1)
+        self.assertEqual(self.peer_reports_down(self.url), 1)   # the report is before the next vote
+        self.clock.now += 1
+        self.run_checks(2)             # a vote at the 2nd check (answers UP) is newer than the report; the 3rd reuses
+        self.assertEqual(len(self.asks), 2)
 
     def test_settings_change_forgets_the_backoff(self):
         self.run_checks(3)

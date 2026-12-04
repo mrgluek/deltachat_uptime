@@ -62,7 +62,7 @@ class TestPeerRTFlags(unittest.TestCase):
         self.assert_carrier("auto", False)
 
     def test_capability_updates_and_leaves_base_order_intact(self):
-        base = ["batch_check", "smtp_check"]
+        base = ["batch_check", "smtp_check", "imaps_check"]
         self.assertEqual(bot._own_peer_caps(), base)
         for value in ("Canary", " ON  ", "off"):
             with self.subTest(value=value):

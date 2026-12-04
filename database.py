@@ -1040,7 +1040,7 @@ def get_chat_id_by_token(token: str) -> int:
         conn.close()
 
 def target_host(url: str) -> str:
-    """Lower-case host of a canonical target (http(s)://, smtp://, host:port, [v6]:port or a bare host/IP)."""
+    """Lower-case host of a canonical target (http(s)://, smtp://, imaps://, host:port, [v6]:port or a bare host/IP)."""
     url = (url or "").strip().lower()
     if "://" in url:
         return (urlparse(url).hostname or "").rstrip(".")
@@ -2904,7 +2904,7 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
                 known_urls.add(url)
             name = str(item.get("name") or url[:MAX_NAME_LENGTH]).strip()
             chk_type = str(item.get("type") or "http").strip().lower()
-            if chk_type not in ("http", "tcp", "ping", "smtp"):
+            if chk_type not in ("http", "tcp", "ping", "smtp", "imaps"):
                 chk_type = "http"
             raw_kw = item.get("expected_keyword")
             kw = str(raw_kw).strip()[:200] if raw_kw else None
@@ -2990,7 +2990,7 @@ def _target_match_keys(url: str) -> set:
         try:
             parsed = urlparse(u)
             host = parsed.hostname
-            port = parsed.port or {"https": 443, "http": 80, "smtp": 25}.get(parsed.scheme)
+            port = parsed.port or {"https": 443, "http": 80, "smtp": 25, "imaps": 993}.get(parsed.scheme)
         except ValueError:
             pass
     else:

@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.0"
+VERSION = "3.3.1"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -10006,7 +10006,7 @@ def help_command(bot, accid, event):
             f"/rmsource <name|key> — Remove a source\n"
             f"/peers (or /probes) — List distributed peer bots and their status\n"
             f"/stats — Bot load, mail, peer traffic and relays\n"
-            f"/gping [from <place>[,<place>]] [limit N] <target> — Measure from other networks with Globalping: `host` (ping), `host:25` (TCP), `https://…` (HEAD), `dns host [MX]`, `trace host[:port]`. E.g. `/gping from RU gluek.info:25`\n"
+            f"/gping [from <place>[,<place>]] [limit N] <target> — Measure from other networks with Globalping: `host` (ping), `host:25` (TCP), `https://…` (HEAD), `dns host [MX]`, `trace host[:port]`. E.g. `/gping from RU gluek.info:25`. With several nodes in a chat one answers; `/gping@name …` picks the node\n"
             f"/rmcore — Delete core dump files in a private chat\n"
             f"/addpeer <email|link> [node_name] — Add remote peer bot (via email or SecureJoin invite)\n"
             f"/rmpeer <email|key> — Remove remote peer bot\n"
@@ -10405,15 +10405,67 @@ def ping_command(bot, accid, event):
         except RuntimeError:
             asyncio.run(_do_ping())
 
+GPING_MIN_PEER_VERSION = (3, 2, 0)  # first version with /gping: an older peer cannot answer it
+
+
+def _gping_answers_here(bot, accid, msg) -> bool:
+    """Whether this node answers a /gping that was not addressed to it (/gping@name always does).
+
+    In a chat that holds several nodes only one answers, so one command spends one budget. Every node
+    computes the choice alone from what it already knows, with no peer message: the candidates are this
+    node and the peers that are members of the chat, speak /gping (version 3.2.0 or newer in the peer
+    table), are not marked offline and have no vote pause (state in memory); the candidate with the
+    lowest key fingerprint answers. Peers are assumed to share this node's admin (they were paired by it)
+    and nobody can tell otherwise without new peer traffic.
+
+    Whenever anything is unknown (the member list, an own or peer key, a failed read) the answer is yes:
+    two answers are better than none. A peer older than 3.3.1 answers whatever the others do; it is
+    still a candidate, so a new node stays silent when such a peer has the lowest key and answers
+    (twice in all) when it has not. Cost: two core calls (members, then their addresses) and one read of
+    the peer list, however many peers there are, and none at all in a chat with a single other member."""
+    try:
+        members = [c for c in (bot.rpc.get_chat_contacts(accid, msg.chat_id) or []) if c != 1]
+        if len(members) < 2:
+            return True  # a 1:1 chat, or a group of the sender and this node only
+        wanted = [p for p in (database.get_all_peers() or [])
+                  if version_tuple(p.get("version")) >= GPING_MIN_PEER_VERSION
+                  and not p.get("is_offline") and database.normalize_fingerprint(p.get("fingerprint"))]
+        if not wanted:
+            return True
+        paused = _paused_vote_peers(wanted)
+        wanted = [p for p in wanted if _vote_peer_key(p) not in paused]
+        if not wanted:
+            return True
+        own_fp = dc_fingerprint.get_self_fingerprint(bot.rpc, accid)
+        if not own_fp:
+            return True
+        contacts = bot.rpc.get_contacts_by_ids(accid, members) or {}
+        addresses = set()
+        for contact in (contacts.values() if isinstance(contacts, dict) else contacts):
+            addr = contact.get("address") if isinstance(contact, dict) else getattr(contact, "address", None)
+            if isinstance(addr, str):
+                addresses.add(addr.lower())
+        keys = [database.normalize_fingerprint(p["fingerprint"]) for p in wanted
+                if (p.get("email") or "").lower() in addresses]
+        return not keys or own_fp.upper() <= min(keys)
+    except Exception as e:
+        logger.debug("/gping: cannot choose the answering node, answering: %s", e)
+        return True
+
+
 @dc_cli.on(events.NewMessage(command="/gping"))
 @command_budget
 def gping_command(bot, accid, event):
     """One Globalping measurement from probes in the places the user names (see globalping.py).
-    Admin only: the hourly budget is shared and a measurement is a request to a third party."""
+    Admin only: the hourly budget is shared and a measurement is a request to a third party.
+    Several nodes in one chat: /gping@name picks one, a plain /gping is answered by one (see _gping_answers_here)."""
     msg = event.msg
     if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="🔒 /gping is available to the bot admin only."))
         return
+    first = (msg.text or "").split(maxsplit=1)
+    if not (first and "@" in first[0]) and not _gping_answers_here(bot, accid, msg):
+        return  # another node answers: no reply, no reaction, no budget
     payload = event.payload.strip()
     if not payload:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=globalping.USAGE))

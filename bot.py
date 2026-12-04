@@ -78,6 +78,7 @@ import blockcheck
 import globalping
 import dc_fingerprint
 import peer_rt
+import sources
 import transports_view
 import watchdog
 from outbox import outbox as dc_outbox, PRIO_ALERT, PRIO_REPLY, PRIO_UPDATE, PRIO_PEER, PRIO_TELEMETRY
@@ -86,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.2.1"
+VERSION = "3.3.0"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -1044,10 +1045,15 @@ def _admin_contact_id(bot, accid):
     return found
 
 
-def _get_admin_chat_ids(bot, accid, chat_ids) -> set:
-    """Returns the subset of chat_ids that the administrator belongs to (1:1 admin chat or groups with the admin)."""
+_UNREAD = object()
+
+
+def _get_admin_chat_ids(bot, accid, chat_ids, admin_chat=_UNREAD) -> set:
+    """Returns the subset of chat_ids that the administrator belongs to (1:1 admin chat or groups with the admin).
+    `admin_chat` is the stored admin_chat_id when the caller has already read it with other settings."""
     allowed = set()
-    admin_chat = database.get_config("admin_chat_id")
+    if admin_chat is _UNREAD:
+        admin_chat = database.get_config("admin_chat_id")
     if admin_chat and str(admin_chat).isdigit():
         allowed.add(int(admin_chat))
 
@@ -1537,14 +1543,15 @@ async def audit_abandoned_chats(now: int = None) -> None:
         _scheduler_cache["resources"] = None  # the scheduler picks the change up at once
 
 
-def _filter_peer_shareable_resources(bot, accid, resources: list[dict]) -> list[dict]:
-    """Applies the peer share scope (/peershare) to local monitors before disclosing them to peers."""
-    scope = database.get_peer_share_scope()
+def _filter_peer_shareable_resources(bot, accid, resources: list[dict], *, scope=None, admin_chat=_UNREAD) -> list[dict]:
+    """Applies the peer share scope (/peershare) to local monitors before disclosing them to peers.
+    `scope` and `admin_chat` are for callers that have read those settings together with the monitors."""
+    scope = scope or database.get_peer_share_scope()
     if scope == "all":
         return list(resources)
     if scope == "none":
         return []
-    allowed = _get_admin_chat_ids(bot, accid, {r.get("dc_chat_id") for r in resources})
+    allowed = _get_admin_chat_ids(bot, accid, {r.get("dc_chat_id") for r in resources}, admin_chat)
     return [r for r in resources if r.get("dc_chat_id") in allowed]
 
 async def _resolve_peer_chat_id(p: dict):
@@ -9994,6 +10001,9 @@ def help_command(bot, accid, event):
             f"/url [base_url] — Set/view base status URL (e.g. `https://up.gluek.info`)\n"
             f"/nodename [name] — Set/view local probe node name (e.g. `Frankfurt-DE`)\n"
             f"/invitepeer — Generate SecureJoin E2EE invite link for pairing with other bots\n"
+            f"/invitesource — Generate a SecureJoin invite for linking a Bouncer bot as a source of relay verdicts\n"
+            f"/sources — List the bound sources\n"
+            f"/rmsource <name|key> — Remove a source\n"
             f"/peers (or /probes) — List distributed peer bots and their status\n"
             f"/stats — Bot load, mail, peer traffic and relays\n"
             f"/gping [from <place>[,<place>]] [limit N] <target> — Measure from other networks with Globalping: `host` (ping), `host:25` (TCP), `https://…` (HEAD), `dns host [MX]`, `trace host[:port]`. E.g. `/gping from RU gluek.info:25`\n"
@@ -12845,6 +12855,10 @@ def on_start(bot, _args):
     bot.logger.info(f"Uptime Bot v{VERSION} is now fully running. Waiting for events...")
     global dc_bot_instance, dc_accid
     dc_bot_instance = bot
+    try:
+        _source_rows()  # bound sources are read once here, so no incoming message has to read them
+    except Exception as exc:
+        logger.warning("Could not read the sources: %s", exc)
     accounts = bot.rpc.get_all_account_ids()
     if accounts:
         dc_accid = accounts[0]
@@ -13299,6 +13313,299 @@ def _handle_sync_data(bot, accid, event):
         logger.error("Error processing sync data (%s)", type(e).__name__)
 
 
+# --- Sources (3.3.0): bound Bouncer clients that ask for relay verdicts ----------------------------------
+# Own tables, own marker family and own tokens: a source is never a peer and a peer is never a source.
+# A request is answered from monitors that exist; nothing is probed and no peer is asked (sources.py).
+SOURCES_ENABLED = os.getenv("SOURCES_ENABLED", "1").strip().lower() not in ("0", "off", "false", "no")
+SOURCE_ACK_GAP = 600  # a bound source repeating its HELLO gets the ACK again at most this often (seconds)
+_source_limiter = sources.SourceLimiter()
+_source_lock = threading.Lock()
+_source_rows_cache = None  # fingerprint -> sources row; None = read again
+
+
+def _source_rows() -> dict:
+    """The bound sources, read once and kept; any change to the table drops it (see _forget_sources)."""
+    global _source_rows_cache
+    with _source_lock:
+        if _source_rows_cache is None:
+            _source_rows_cache = {r["fingerprint"]: r for r in database.get_all_sources()}
+        return _source_rows_cache
+
+
+def _forget_sources(fingerprint: str | None = None):
+    global _source_rows_cache
+    with _source_lock:
+        _source_rows_cache = None
+    if fingerprint:
+        _source_limiter.forget(fingerprint)
+
+
+def _source_for_chat(chat_id) -> dict | None:
+    return next((r for r in _source_rows().values() if r.get("chat_id") == chat_id), None)
+
+
+def _notify_admin_threadsafe(text: str):
+    if async_event_loop and async_event_loop.is_running():
+        asyncio.run_coroutine_threadsafe(send_admin_notification(text), async_event_loop)
+
+
+def _source_reply(bot, accid, chat_id, text, *, fp, key, expires_in=None, label="source reply", priority=PRIO_REPLY):
+    _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text), priority=priority, key=key,
+                            expires_in=expires_in, label=label, kind="source")
+
+
+def _handle_source_frame(bot, accid, msg, text) -> bool:
+    """True when the message is a source frame: it starts with `[UPTIME_SRC_<KIND>]`, holds no peer marker
+    and is in a 1:1 chat. It is then handled or dropped here and never reaches the greeting, so a stranger's
+    frame changes no state and gets no reply. Anything else (a group message, a peer frame that only quotes
+    the marker in an error or a URL) is not touched and goes on as on 3.2.x. Never true with the flag off."""
+    if not SOURCES_ENABLED:
+        return False
+    kind = sources.frame_kind(text)
+    if kind is None or "[UPTIME_PEER_" in text:
+        return False
+    try:
+        return _process_source_frame(bot, accid, msg, text, kind)
+    except Exception as exc:
+        logger.error("Error handling a source frame (%s)", type(exc).__name__)
+        return True
+
+
+def _process_source_frame(bot, accid, msg, text, kind) -> bool:
+    known = _source_for_chat(msg.chat_id)
+    if not _source_limiter.allow_chat(msg.chat_id, sources.FRAMES_PER_MINUTE if known else sources.UNBOUND_FRAMES_PER_MINUTE):
+        return True
+    if known is None and not _is_single_chat_id(bot, accid, msg.chat_id):
+        return False  # a group message: not ours
+    if sources.frame_too_big(text) or kind not in ("HELLO", "VERDICT_REQ"):
+        return True
+    if not getattr(msg, "show_padlock", False):
+        return True  # encrypted only
+    if known is None and not _source_limiter.allow_unbound():
+        return True
+    fp = database.normalize_fingerprint(_get_peer_fingerprint(bot, accid, msg.from_id))
+    if not fp:
+        return True
+    if known and known["fingerprint"] != fp:
+        # The chat of a bound source, another key: dropped, never re-bound
+        if _source_limiter.warn_once(("key", known["fingerprint"]), 86400):
+            logger.warning("A message in the chat of source ...%s came with another key; dropped", known["fingerprint"][-8:])
+            _notify_admin_threadsafe(
+                f"⚠️ Source **{known.get('name') or 'Source'}** (key …{known['fingerprint'][-8:]}) now sends with a "
+                f"different key. Its messages are ignored; remove it with `/rmsource {known['fingerprint'][-8:]}` and pair again.")
+        return True
+    parsed = sources.extract_frame(text)
+    if parsed is None:
+        return True
+    source = _source_rows().get(fp)
+    if kind == "HELLO":
+        _source_hello(bot, accid, msg, fp, source, parsed[1])
+    elif source is not None and source.get("enabled"):
+        _source_request(bot, accid, msg, source, parsed[1])
+    elif _source_limiter.warn_once(("unbound", msg.chat_id)):
+        logger.warning("Ignoring a source request from an unbound sender in chat %s", msg.chat_id)
+    return True
+
+
+def _is_single_chat_id(bot, accid, chat_id) -> bool:
+    try:
+        return is_single_chat(bot.rpc.get_basic_chat_info(accid, chat_id))
+    except Exception:
+        return False
+
+
+def _source_hello(bot, accid, msg, fp, source, body):
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    if source is not None:
+        # Already bound (e.g. its first ACK was lost): answer again without touching the token or the row
+        if msg.chat_id == source.get("chat_id") and _source_limiter.may_ack(fp, SOURCE_ACK_GAP):
+            _source_reply(bot, accid, msg.chat_id, sources.hello_ack(database.get_local_node_name(), VERSION, time.time()),
+                          fp=fp, key=("src_ack", fp), label="source hello ack")
+        return
+    token = data.get("token")
+    addr = _field(bot.rpc.get_contact(accid, msg.from_id), "address")
+    addr = addr if isinstance(addr, str) else ""
+    caps = [sources.plain(c, 32) for c in (data.get("caps") if isinstance(data.get("caps"), list) else [])[:16]
+            if isinstance(c, str)]
+    name = sources.plain(data.get("name"), 40) or "Source"
+    result = database.bind_source_with_token(
+        token if isinstance(token, str) and len(token) <= 128 else None, fp, addr, name, msg.chat_id,
+        sources.plain(data.get("version"), 32), caps)
+    if result != "ok":
+        if _source_limiter.warn_once(("hello", msg.chat_id)):
+            logger.warning("Ignoring source HELLO from chat %s: %s", msg.chat_id, result)
+        return
+    _forget_sources(fp)
+    _source_reply(bot, accid, msg.chat_id, sources.hello_ack(database.get_local_node_name(), VERSION, time.time()),
+                  fp=fp, key=("src_ack", fp), label="source hello ack")
+    _notify_admin_threadsafe(
+        f"🔗 **New source linked:** {name} (key …{fp[-8:]}, `{addr}`). Remove with `/rmsource {fp[-8:]}`.")
+
+
+def _source_request(bot, accid, msg, source, body):
+    fp, chat_id = source["fingerprint"], msg.chat_id
+    if chat_id != source.get("chat_id"):
+        # Same key from another 1:1 chat (the bot moved relay): follow it
+        if not _is_single_chat_id(bot, accid, chat_id):
+            return
+        addr = _field(bot.rpc.get_contact(accid, msg.from_id), "address")
+        addr = addr if isinstance(addr, str) else None
+        database.touch_source(fp, email=addr, chat_id=chat_id)
+        _forget_sources()
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return
+    now = time.time()
+    node, limiter = database.get_local_node_name(), _source_limiter
+    req, err = sources.parse_request(obj)
+    if req is None:
+        error, extra = err
+        if error and limiter.may_reply_limited(fp):
+            _source_reply(bot, accid, chat_id, sources.error_response(extra["req_id"], error, node, VERSION, now, extra),
+                          fp=fp, key=("src_err", fp), label="source error")
+        return
+    replay = limiter.replay(fp, req.req_id)
+    if replay is not None:
+        if replay[0] == "resend":
+            _source_reply(bot, accid, chat_id, replay[1], fp=fp, key=("src_resp", fp, req.req_id),
+                          expires_in=_source_ttl(req, now), label="source verdict", priority=PRIO_PEER)
+        return
+    if sources.stale(req, now):
+        if limiter.may_reply_stale(fp):
+            _source_reply(bot, accid, chat_id, sources.error_response(req.req_id, "stale", node, VERSION, now, {"now": int(now)}),
+                          fp=fp, key=("src_err", fp), label="source error")
+        return
+    verdict, retry_after = limiter.admit(fp)
+    if verdict != "ok":
+        if limiter.may_reply_limited(fp):
+            _source_reply(bot, accid, chat_id, sources.error_response(
+                req.req_id, "rate_limited", node, VERSION, now, {"retry_after": retry_after}),
+                fp=fp, key=("src_err", fp), label="source error")
+        return
+    limiter.remember(fp, req.req_id, None)
+    text = _answer_source_request(bot, accid, req, node, now)
+    limiter.set_response(fp, req.req_id, text)
+    _source_reply(bot, accid, chat_id, text, fp=fp, key=("src_resp", fp, req.req_id),
+                  expires_in=_source_ttl(req, now), label="source verdict")
+
+
+def _source_ttl(req, now) -> float:
+    return max(1.0, min(float(sources.MAX_ANSWER_TTL), req.answer_by - now))
+
+
+def _answer_source_request(bot, accid, req, node_name: str, now: float) -> str:
+    """The VERDICT_RESP frame for a request, from existing monitors only: one monitor read on one
+    connection, one share-scope filter for all rows, no probe, no peer mail, no query per host or check."""
+    plans, urls = sources.plan_request(req, _source_host_safe)
+    rows = []
+    if urls:
+        found, settings = database.get_source_monitors(urls, ("peer_share_scope", "admin_chat_id"))
+        rows = _filter_peer_shareable_resources(
+            bot, accid, found, scope=database.peer_share_scope_from(settings.get("peer_share_scope")),
+            admin_chat=settings.get("admin_chat_id"))
+    return sources.ok_response(req.req_id, sources.compose(plans, rows, node_name, now, _source_row_interval), node_name, VERSION, now)
+
+
+def _source_row_interval(row: dict, interval: int, now: float) -> int:
+    """How often the monitor is really checked: a monitor down for days is checked less often."""
+    return effective_check_interval(max(10, interval), row.get("status"), row.get("last_changed"), now)
+
+
+def _source_host_safe(host: str) -> bool:
+    template, check_type = sources.SAFETY_PROBE
+    return is_safe_target_url(template.format(h=host), check_type, resolve_dns=False)
+
+
+@dc_cli.on(events.NewMessage(command="/invitesource"))
+@command_budget
+def invitesource_command(bot, accid, event):
+    msg = event.msg
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
+        return
+    if not SOURCES_ENABLED:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Sources are disabled on this node (`SOURCES_ENABLED`)."))
+        return
+    try:
+        chat_info = bot.rpc.get_basic_chat_info(accid, msg.chat_id)
+        if not chat_info or not is_single_chat(chat_info):
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Use this command in a private chat with the bot."))
+            return
+        if not getattr(msg, "show_padlock", False):
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Use this command in an encrypted private chat with the bot."))
+            return
+        qr_link = bot.rpc.get_chat_securejoin_qr_code(accid, None)
+        token = database.create_source_invite()
+        ttl = database.SOURCE_INVITE_TTL_SECONDS // 3600
+        reply = (
+            "🔗 **Source invite (E2E SecureJoin)**\n\n"
+            "To let a Bouncer bot ask this node for relay verdicts, send this to it:\n"
+            f"`/addsource {qr_link} token={token} {database.get_local_node_name()}`\n\n"
+            f"Single use, expires in {ttl} h. Whoever uses it can ask this node about the monitors this bot may "
+            "disclose (`/peershare`); it never becomes a peer and nothing is probed for it.\n"
+            "⚠️ Keep this message private."
+        )
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
+    except Exception as exc:
+        logger.error("Failed to create a source invite: %s", exc)
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Failed to create the invite. Check server logs for details."))
+
+
+@dc_cli.on(events.NewMessage(command="/sources"))
+@command_budget
+def sources_command(bot, accid, event):
+    msg = event.msg
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
+        return
+    rows = database.get_all_sources()
+    if not rows:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+            text="No sources. Use `/invitesource` to let a Bouncer bot ask this node for relay verdicts."))
+        return
+    lines = ["🔗 **Sources:**"]
+    for row in rows:
+        bound = datetime.datetime.fromtimestamp(row.get("created_at") or 0, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        last = _source_limiter.last_request_at(row["fingerprint"])
+        last_text = "none since start" if last is None else f"{max(0, int((time.time() - last) // 60))} min ago"
+        try:
+            caps = ", ".join(json.loads(row.get("caps") or "[]")) or "-"
+        except ValueError:
+            caps = "-"
+        lines.append(
+            f"• **{row.get('name') or 'Source'}** …{row['fingerprint'][-8:]} (`{row.get('email') or '?'}`), bound {bound}, "
+            f"last request {last_text}, {_source_limiter.requests_last_hour(row['fingerprint'])} in the last hour, "
+            f"v{row.get('version') or '?'}, caps: {caps}{'' if row.get('enabled') else ' (disabled)'}")
+    lines.append("Remove with `/rmsource <name|key>`.")
+    _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="\n".join(lines)))
+
+
+@dc_cli.on(events.NewMessage(command="/rmsource"))
+@command_budget
+def rmsource_command(bot, accid, event):
+    msg = event.msg
+    if not _is_dc_admin(bot, accid, msg.from_id, msg=msg):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
+        return
+    ident = (event.payload or "").strip()
+    if not ident:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: `/rmsource <name|key>` (key: the last 8+ hex digits shown by `/sources`)"))
+        return
+    row = database.find_source(ident)
+    if row and database.remove_source(row["fingerprint"]):
+        _forget_sources(row["fingerprint"])
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+            text=f"✅ Source **{row.get('name') or 'Source'}** (key …{row['fingerprint'][-8:]}) removed. Its messages are ignored from now on."))
+    else:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Source `{ident}` not found (or the key suffix matches several, or is shorter than 8 digits)."))
+
+
 @dc_cli.on(events.NewMessage(is_bot=None))
 def on_new_message(bot, accid, event):
     arrived_at = time.monotonic()
@@ -13324,6 +13631,13 @@ def on_new_message(bot, accid, event):
         except Exception as exc:
             logger.warning("Peer carrier mail in chat %s failed (%s)", msg.chat_id, type(exc).__name__)
         return
+
+    # Source frames (Bouncer): handled or dropped here, never greeted. An ordinary message pays for this
+    # one substring test and, below, one in-memory lookup of the source chats.
+    if sources.has_marker(text) and _handle_source_frame(bot, accid, msg, text):
+        return
+    if SOURCES_ENABLED and _source_for_chat(msg.chat_id) is not None:
+        return  # anything else in a source chat: no greeting, no help text, no reply
 
     if "[UPTIME_PEER_" in text and (len(text) > PEER_MAX_BYTES or len(text.encode("utf-8")) > PEER_MAX_BYTES):
         logger.warning("Peer protocol payload exceeds byte limit; ignoring")
@@ -13360,11 +13674,17 @@ def on_new_message(bot, accid, event):
             if not peer:
                 # Unknown bots are only accepted with a one-time token issued by /invitepeer on this node
                 invite_token = hello_data.get("invite_token")
+                if SOURCES_ENABLED and _source_for_chat(msg.chat_id) is not None:
+                    logger.warning(f"Ignoring peer HELLO from {sender_addr}: its chat belongs to a source")
+                    return  # a source never becomes a peer (in memory: no lookup for strangers)
                 if not database.consume_peer_invite_token(invite_token):
                     logger.warning(f"Ignoring peer HELLO from unknown sender {sender_addr} without a valid invite token")
                     return
                 # Bind the key right away if the handshake is encrypted (it is after SecureJoin)
                 fp = _get_peer_fingerprint(bot, accid, msg.from_id, sender_addr) if getattr(msg, "show_padlock", False) else None
+                if fp and database.normalize_fingerprint(fp) in _source_rows():
+                    logger.warning(f"Ignoring peer HELLO from {sender_addr}: its key is a bound source")
+                    return
                 database.add_or_update_peer(sender_addr, peer_node, msg.chat_id, int(time.time()), fingerprint=fp)
                 peer = database.get_peer(sender_addr)
                 peer_node = peer["node_name"]

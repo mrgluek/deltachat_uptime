@@ -154,6 +154,8 @@ _INTERNAL_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".localdomain
                       ".corp", ".home", ".private", ".test", ".invalid", ".example", ".onion")
 
 
+_YGGDRASIL_NET = ipaddress.ip_network("200::/7")   # an overlay network: only nodes on it can reach these addresses
+
 # getaddrinfo errors that mean "this name has no address", as opposed to a lookup that failed
 _UNRESOLVED_ERRNOS = frozenset(getattr(socket, n) for n in ("EAI_NONAME", "EAI_NODATA") if hasattr(socket, n))
 
@@ -188,6 +190,9 @@ async def ensure_public_host(host: str, *, resolver=None, allow_unresolved: bool
     ip = literal_ip(host)
     if ip is not None:
         if not is_public_ip(ip):
+            if isinstance(ip, ipaddress.IPv6Address) and ip in _YGGDRASIL_NET:
+                raise GuardError("Refused: Yggdrasil addresses (200::/7) are not reachable from Globalping's probes. "
+                                 "Use /ping, which checks them from this node.")
             raise GuardError("Refused: only public addresses are sent to Globalping.")
         return str(ip)
     try:

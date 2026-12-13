@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **An IPv6 address written in an `http(s)://` URL was connected to without the route check**: aiohttp does not ask the resolver for a literal address, so on a node without IPv6 `http://[2a00::1]/` was reported DOWN ("Connect call failed") instead of skipped like ping and TCP. The check (and every redirect hop to a literal address) now asks the same question as the resolver does.
 
+### Audit fixes (Gemini Neon security and load review of the PR, each verified by a test that fails on the first 3.3.3 commit)
+- A retry that finds the target is Yggdrasil-only on a node without `YGG_ENABLED` (attempt 1 timed out in DNS) no longer ends as DOWN: the check stops as "not checked".
+- `/add http://[200::/7 address]/` no longer fetches the page title on a node without `YGG_ENABLED` (the address in the URL skipped the resolver's guard).
+- A HEAD whose redirect points at an address this node cannot use is not repeated as GET on every check (one request, not two).
+- A single cross-check answer is filed under the target this node asked about, not the url in the answer, and not at all from a peer that lacks `ygg_check` for a Yggdrasil target; the answer is no longer validated with a DNS lookup on the receiving thread.
+- Quorum: a monitor that no live peer can check (Yggdrasil, smtp, imaps) is decided by this node alone, as with no peers, instead of waiting for a vote nobody can answer; `_peer_cross_check_allowed` asks the same.
+- `/ping -6 name` of a dual-stack name whose IPv6 addresses are all Yggdrasil is treated as a Yggdrasil target; `-4` never is. The answer classification is stored when the DNS answer is cached (a bounded table that evicts the oldest name, not all), so telemetry, votes and incoming metrics do no address parsing and take no lock.
+- A peer that was added to a vote only because it has `ygg_check` (outside the 7-peer sample) is sent the Yggdrasil targets only, not the whole batch. A skipped Yggdrasil probe target already stored as `skip` is not written again every minute.
+- Not changed: capabilities are still kept in memory per address like every other capability (lost at a restart until the next announcement, which only means a Yggdrasil target is decided locally meanwhile); a name that has not been resolved yet in this process is judged as not Yggdrasil, so it can reach a peer without the overlay once, and that peer abstains.
+- `docker-compose.yml` passes `YGG_ENABLED` (default 0).
+
 ### Load
 Nothing new runs on a timer and no loop gained a database call, DNS query or socket: the capability test is a memory lookup per target (the address text, or one read of the DNS cache) and runs where `_peer_can_check` already ran for smtp/imaps. `YGG_ENABLED` only adds a string to the announced capabilities. `tests/test_release_333.py` runs 1,350 targets x 8 peers through it with the database, `getaddrinfo` and the route probe replaced by functions that fail the test. The literal-address check in HTTP is one UDP `connect()` (no packet) per check of a target that is an IPv6 literal, as ping and TCP already did.
 

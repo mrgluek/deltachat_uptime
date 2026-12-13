@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.2"
+VERSION = "3.3.3"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -355,6 +355,7 @@ def get_bot_invite_link() -> str:
 async_event_loop = None
 
 # Peering globals
+_pending_peer_requests = {}  # req_id -> the target a single cross-check asked about (the answer's own url is not trusted)
 pending_peer_checks = {} # req_id -> (Future, expected_count, list_of_responses, expected_chat_ids)
 _pending_peer_rtt = {}  # req_id -> {chat_id: _PeerRtt}, single and batch
 _peer_answer_lock = threading.Lock()
@@ -372,7 +373,12 @@ PEER_CAP_BATCH_CHECK = "batch_check"
 PEER_CAP_SMTP_CHECK = "smtp_check"
 # imaps:// targets (3.2.0): same rule, an older peer refuses the target and abstains
 PEER_CAP_IMAPS_CHECK = "imaps_check"
-OWN_PEER_CAPS = [PEER_CAP_BATCH_CHECK, PEER_CAP_SMTP_CHECK, PEER_CAP_IMAPS_CHECK]
+# Yggdrasil (3.3.3): targets in 200::/7 go only to peers that announce this. A node announces it only when
+# YGG_ENABLED=1 says it has a route into the overlay (set by hand, default off); any other node could only
+# answer "not checked", and a node without the overlay must not be asked or counted as a voter.
+PEER_CAP_YGG = "ygg_check"
+YGG_ENABLED = os.environ.get("YGG_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+OWN_PEER_CAPS = [PEER_CAP_BATCH_CHECK, PEER_CAP_SMTP_CHECK, PEER_CAP_IMAPS_CHECK] + ([PEER_CAP_YGG] if YGG_ENABLED else [])
 # Check type -> the capability a peer needs to check it (types not listed need none)
 PEER_CHECK_CAPS = {"smtp": PEER_CAP_SMTP_CHECK, "imaps": PEER_CAP_IMAPS_CHECK}
 PEER_CAP_RT = "rt1"
@@ -1776,6 +1782,7 @@ async def request_peer_cross_checks(target_dict: dict, timeout: float = 8.0, pee
     # Chats rather than addresses: a peer may answer from another relay address than it used before.
     expected_chats = {chat_id for _, chat_id in valid_peers}
     pending_peer_checks[req_id] = (fut, len(valid_peers), responses, expected_chats)
+    _pending_peer_requests[req_id] = target_dict
     timings = _pending_peer_rtt[req_id] = {}
     is_vote = _peer_vote_round.get() is not None
     kind = None if is_vote else "ping"
@@ -1804,6 +1811,7 @@ async def request_peer_cross_checks(target_dict: dict, timeout: float = 8.0, pee
         logger.warning(f"Error during peer cross-check wait: {e}")
     finally:
         pending_peer_checks.pop(req_id, None)
+        _pending_peer_requests.pop(req_id, None)
         _pending_peer_rtt.pop(req_id, None)
 
     for timing in timings.values():
@@ -1828,9 +1836,12 @@ def _peer_supports(peer: dict, cap: str) -> bool:
 
 
 def _peer_can_check(peer: dict, target: dict) -> bool:
-    """Whether a peer understands the target's check type (smtp:// and imaps:// need a capability)."""
+    """Whether a peer understands the target's check type (smtp:// and imaps:// need a capability) and, for a
+    Yggdrasil target, has the overlay (PEER_CAP_YGG)."""
     cap = PEER_CHECK_CAPS.get(target.get("type") or "http")
-    return cap is None or _peer_supports(peer, cap)
+    if cap is not None and not _peer_supports(peer, cap):
+        return False
+    return _peer_supports(peer, PEER_CAP_YGG) or not _target_needs_ygg(target)
 
 
 def telemetry_interval(peer_count: int) -> int:
@@ -2087,6 +2098,15 @@ async def _flush_cross_checks(batch: list, *, urgent: bool = True) -> None:
         # Peers known to be offline would only make everyone wait for the timeout
         live = [p for p in peers if not p.get("is_offline")]
         peers = pick_vote_peers(live, reporters)
+        ygg_keys = {key for key, (t, _) in by_key.items() if _target_needs_ygg(t)}   # deduplicated targets only
+        ygg_only_peers = set()
+        if ygg_keys:
+            # The sample may hold only peers without the overlay: the ones that can check it are always asked,
+            # but a peer added only for that gets the Yggdrasil targets, not the whole batch
+            chosen = {_vote_peer_key(p) for p in peers}
+            extra = [p for p in live if _vote_peer_key(p) not in chosen and _peer_supports(p, PEER_CAP_YGG)]
+            ygg_only_peers = {_vote_peer_key(p) for p in extra}
+            peers = peers + extra
         stat_event("vote")
         modes = {}
         if not urgent:
@@ -2125,8 +2145,9 @@ async def _flush_cross_checks(batch: list, *, urgent: bool = True) -> None:
                 continue
             p_node = p.get("node_name") or ""
             p_items = []
+            ygg_only = _vote_peer_key(p) in ygg_only_peers
             for key, t in items:
-                if not _peer_can_check(p, t):
+                if (ygg_only and key not in ygg_keys) or not _peer_can_check(p, t):
                     continue
                 if p_node and database.is_node_target_ignored(p_node, t.get("url", "")):
                     results[key].append({
@@ -2301,7 +2322,8 @@ def _parse_batch_targets(raw) -> list:
 
 async def _peer_cross_check_allowed(resources: list[dict]) -> bool:
     """A failing monitor's URL is only sent to peers if at least one of its chats is within the share scope."""
-    if not await asyncio.to_thread(database.get_all_peers):
+    peers = await asyncio.to_thread(database.get_all_peers)
+    if not peers or not any(not p.get("is_offline") and _peer_can_check(p, resources[0]) for p in peers):
         return False
     shareable = await asyncio.to_thread(_filter_peer_shareable_resources, dc_bot_instance, dc_accid, resources)
     return bool(shareable)
@@ -2611,7 +2633,8 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
             "last_checked": r.get("last_checked") or now
         })
 
-    has_capped_types = any(m["type"] in PEER_CHECK_CAPS for m in shared_metrics)
+    ygg_urls = {m["url"] for m in shared_metrics if _target_needs_ygg(m)}   # once per tick, not per peer
+    has_capped_types = bool(ygg_urls) or any(m["type"] in PEER_CHECK_CAPS for m in shared_metrics)
 
     # 2. Results for probe targets, for every peer that asked for them (not only the one that owns the settings)
     probe_by_source = {}
@@ -2628,10 +2651,13 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
             "latency_ms": pt.get("last_latency_ms"),
             "last_checked": pt.get("last_checked") or now
         }
+        if _target_needs_ygg(item):
+            ygg_urls.add(url)
+            has_capped_types = True
+        has_capped_types = has_capped_types or item["type"] in PEER_CHECK_CAPS
         for source in {(a or "").lower() for a in asked}:
             if source:
                 probe_by_source.setdefault(source, []).append(item)
-            has_capped_types = has_capped_types or item["type"] in PEER_CHECK_CAPS
 
     self_addr = _get_self_addr(dc_bot_instance, dc_accid)
     node_name = database.get_local_node_name()
@@ -2643,7 +2669,10 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
         idle_gap = max(TELEMETRY_IDLE_INTERVAL, change_gap)
         all_metrics = probe_by_source.get(email, []) + shared_metrics
         if has_capped_types:   # an older peer would drop (or mis-handle) check types it does not know
-            all_metrics = [m for m in all_metrics if _peer_can_check(p, m)]
+            has_ygg = _peer_supports(p, PEER_CAP_YGG)
+            all_metrics = [m for m in all_metrics
+                           if (m["type"] not in PEER_CHECK_CAPS or _peer_supports(p, PEER_CHECK_CAPS[m["type"]]))
+                           and (has_ygg or m["url"] not in ygg_urls)]
         identity = _peer_identity(p)
         rt_state = _telemetry_rt_peers.get(identity)
         match = _up_peer_rt_link(p.get("chat_id"), p.get("fingerprint"))
@@ -3120,6 +3149,7 @@ def _dns_cache_put(host: str, ips, ttl) -> tuple:
     with _dns_cache_lock:
         _dns_cache[host] = (now + ttl, ips)
         _dns_cache.move_to_end(host)
+        _note_ygg_name(host, ips)
         if len(_dns_cache) > DNS_CACHE_MAX_ENTRIES and now >= _dns_cache_sweep_at:
             for expired in [key for key, (expires, _) in _dns_cache.items() if expires <= now]:
                 del _dns_cache[expired]
@@ -3158,6 +3188,61 @@ def _literal_ip(host: str):
         return None
 
 
+_YGG_NET = ipaddress.ip_network("200::/7")
+YGG_UNAVAILABLE_MSG = "Yggdrasil not available on this node"
+_ygg_name_memo = {}   # host name -> (answer is Yggdrasil only, its IPv6 addresses are Yggdrasil only); bounded, see _dns_cache_put
+_YGG_NAME_MEMO_MAX = 4096
+
+
+def _is_ygg_ip(ip) -> bool:
+    """True for an address in the Yggdrasil range 200::/7 (an ipaddress object or text)."""
+    if isinstance(ip, str):
+        if ":" not in ip:
+            return False   # IPv4 text: no parsing
+        try:
+            ip = ipaddress.ip_address(ip.split("%", 1)[0].strip("[]"))
+        except ValueError:
+            return False
+    return isinstance(ip, ipaddress.IPv6Address) and ip in _YGG_NET
+
+
+def _note_ygg_name(host: str, ips) -> None:
+    """Remembers whether a resolved answer is Yggdrasil only (called with the DNS cache lock held, once per
+    resolution, so the per-target tests below never parse addresses or take the lock)."""
+    ips = tuple(ips)
+    v6 = [ip for ip in ips if ":" in ip]
+    flags = (bool(ips) and all(_is_ygg_ip(ip) for ip in ips), bool(v6) and all(_is_ygg_ip(ip) for ip in v6))
+    if flags == (False, False):
+        _ygg_name_memo.pop(host, None)
+        return
+    if host not in _ygg_name_memo and len(_ygg_name_memo) >= _YGG_NAME_MEMO_MAX:
+        _ygg_name_memo.pop(next(iter(_ygg_name_memo)))   # the oldest, not everything
+    _ygg_name_memo[host] = flags
+
+
+def _target_needs_ygg(target) -> bool:
+    """Whether a target (a dict with "url", optionally "family") can only be reached over Yggdrasil: its host
+    is an address in 200::/7, or a name whose last known answer holds nothing else (for family 6: nothing else
+    among its IPv6 addresses; family 4 never). Memory only: no DNS query, no database, no lock. A name that
+    has not been resolved in this process is judged as not Yggdrasil: such a target reaches peers that cannot
+    check it, and they abstain (the check itself is guarded, see pick_probe_addresses)."""
+    url = (target or {}).get("url")
+    if not url:
+        return False
+    family = (target or {}).get("family")
+    if family == 4:
+        return False
+    host = database.target_host(str(url))
+    if not host:
+        return False
+    if ":" in host:
+        return _is_ygg_ip(host)
+    flags = _ygg_name_memo.get(host)
+    if flags is None:
+        return False
+    return flags[1] if family == 6 else flags[0]
+
+
 class NoIPv6Error(OSError):
     """The target is IPv6-only (or IPv6 was asked for), but this node has no route to IPv6 at all.
 
@@ -3166,6 +3251,12 @@ class NoIPv6Error(OSError):
 
 class NoAddressForFamilyError(OSError):
     """-4 / -6 was asked for, but the name has no address of that family."""
+
+
+class NoYggdrasilError(NoIPv6Error):
+    """Every address of the target is a Yggdrasil address and this node is not set up for it (YGG_ENABLED).
+
+    Not a failure of the target: such a check is skipped (abstains) instead of trying the default route."""
 
 
 NO_IPV6_MSG = "No IPv6 connectivity on this node"
@@ -3586,6 +3677,11 @@ def pick_probe_addresses(host: str, ips: list[str], family: int | None = None) -
         ips = [ip for ip in ips if (":" in ip) == (family == 6)]
         if not ips:
             raise NoAddressForFamilyError(f"{host} has no IPv{family} address")
+    if not YGG_ENABLED:
+        kept = [ip for ip in ips if not _is_ygg_ip(ip)]
+        if not kept:
+            raise NoYggdrasilError(YGG_UNAVAILABLE_MSG)
+        ips = kept
     usable = [ip for ip in ips if ":" not in ip or has_route_to(ip)]
     if not usable:
         raise NoIPv6Error(NO_IPV6_MSG)
@@ -3739,6 +3835,9 @@ def _target_host(validated: str, check_type: str) -> str:
 def _no_ipv6_note(url: str, check_type: str) -> str:
     """Warning for /add when the target is an IPv6 address this node cannot reach."""
     ip = _literal_ip(_target_host(url, check_type))
+    if ip and _is_ygg_ip(ip) and not YGG_ENABLED:
+        return ("\n⚠️ This node is not set up for Yggdrasil (`YGG_ENABLED`): its checks of this target are skipped "
+                "(not counted as DOWN); only nodes with Yggdrasil check it.")
     if ip and ":" in ip and not has_route_to(ip):
         return ("\n⚠️ This node has no IPv6 connectivity: its checks of this target are skipped "
                 "(not counted as DOWN) until IPv6 works here.")
@@ -4390,6 +4489,16 @@ def format_redirects(trail) -> str | None:
         parts.append(f"`{status}` → `{shown}`")
     return " → ".join(parts)
 
+def _guard_literal_host(url: str, family: int | None) -> None:
+    """aiohttp connects to an address written in the URL without asking the resolver, so the checks the
+    resolver applies (family, no IPv6 route, Yggdrasil not set up here) are made for it here. Raises
+    NoIPv6Error / NoYggdrasilError / NoAddressForFamilyError."""
+    host = urlparse(url).hostname or ""
+    literal = _literal_ip(host)
+    if literal:
+        pick_probe_addresses(host, [literal], family)
+
+
 @contextlib.asynccontextmanager
 async def _safe_http_request(sess, method: str, url: str, **kwargs):
     """Performs an HTTP request following redirects manually, re-validating every hop
@@ -4409,6 +4518,7 @@ async def _safe_http_request(sess, method: str, url: str, **kwargs):
             next_url = urljoin(str(resp.url) if getattr(resp, "url", None) else current_url, location)
             if not await _prewarm_target_dns(next_url, "http") or not is_safe_target_url(next_url, "http", resolve_dns=False):
                 raise aiohttp.ClientError(f"Redirect to blocked address: {next_url[:200]}")
+            _guard_literal_host(next_url, None)
             if resp.status == 303 and method.upper() != "HEAD":
                 method = "GET"
             if trail is not None:
@@ -4608,7 +4718,8 @@ async def _run_single_check(resource, session, keyword_error_limit):
                                 return True, details, elapsed_ms
                             elif resp.status == 405:
                                 head_405 = True
-                    except (asyncio.TimeoutError, aiohttp.ClientConnectorError):
+                    except (asyncio.TimeoutError, aiohttp.ClientConnectorError, NoIPv6Error, BlockedAddressError,
+                            NoAddressForFamilyError):
                         # Timeout, refused, DNS or certificate error: a GET would fail the same way and,
                         # for a hung target, hold a check slot for another full timeout
                         raise
@@ -4634,6 +4745,7 @@ async def _run_single_check(resource, session, keyword_error_limit):
                     # Keyword check requires body reading (max 128KB)
                     return await _do_get(sess, 131072, is_local)
 
+            _guard_literal_host(url, family)
             if session is not None and not getattr(session, "closed", False) and family is None:
                 return await _check_http(session, is_local=False)
             else:
@@ -4719,6 +4831,8 @@ async def _run_single_check(resource, session, keyword_error_limit):
         return False, "Timeout", elapsed_ms
     except BlockedAddressError:
         return False, BLOCKED_TARGET_MSG, None
+    except NoYggdrasilError:
+        return None, YGG_UNAVAILABLE_MSG, None
     except NoIPv6Error:
         return None, NO_IPV6_MSG, None  # None = not checked here: neither UP nor DOWN
     except NoAddressForFamilyError as e:
@@ -4727,6 +4841,8 @@ async def _run_single_check(resource, session, keyword_error_limit):
         os_error = getattr(e, "os_error", None)
         if isinstance(os_error, BlockedAddressError):
             return False, BLOCKED_TARGET_MSG, None
+        if isinstance(os_error, NoYggdrasilError):
+            return None, YGG_UNAVAILABLE_MSG, None
         if isinstance(os_error, NoIPv6Error):
             return None, NO_IPV6_MSG, None
         if isinstance(os_error, NoAddressForFamilyError):
@@ -5188,7 +5304,7 @@ def _take_peer_suspect(rep: dict) -> str | None:
 
 
 QUORUM_CONTEXT_TTL = 10.0
-_quorum_ctx = {"at": float("-inf"), "live": False, "modes": {}, "shared": {}}
+_quorum_ctx = {"at": float("-inf"), "live": [], "modes": {}, "shared": {}}
 _quorum_ctx_lock = threading.Lock()
 
 
@@ -5204,13 +5320,15 @@ def _quorum_resource_ids_sync(group: list[dict]) -> set:
         if now - ctx["at"] >= QUORUM_CONTEXT_TTL or ctx.get("generation") != database.quorum_generation:
             generation = database.quorum_generation
             peers = database.get_all_peers()
-            ctx.update(at=now, generation=generation, live=any(not p.get("is_offline") for p in peers or []),
+            ctx.update(at=now, generation=generation, live=[p for p in peers or [] if not p.get("is_offline")],
                        modes={}, shared={})
         live, modes, shared = ctx["live"], ctx["modes"], ctx["shared"]
     if not live:
         return set()
     result = set()
     for r in group:
+        if not any(_peer_can_check(p, r) for p in live):
+            continue   # nobody who can check this target (smtp/imaps/Yggdrasil): this node decides alone
         chat = r["dc_chat_id"]
         if chat not in modes:
             modes[chat] = database.get_chat_alert_mode(chat)
@@ -5574,8 +5692,10 @@ async def check_group_task(group, semaphore, session=None):
         _count_check(is_up, latency_ms, rep["url"])
         is_up = for_peers(is_up, error_msg)
         if is_up is None:  # this node cannot check it (no IPv6, private address here)
-            if error_msg in (BLOCKED_TARGET_MSG, RATE_LIMITED_MSG, PING_UNRELIABLE_MSG, PING_UNAVAILABLE_MSG):
+            if error_msg in (BLOCKED_TARGET_MSG, RATE_LIMITED_MSG, PING_UNRELIABLE_MSG, PING_UNAVAILABLE_MSG, YGG_UNAVAILABLE_MSG) \
+                    and not (error_msg == YGG_UNAVAILABLE_MSG and rep.get("last_status") == "skip"):
                 # Not the last result: an earlier "down" would keep going to the peer in telemetry
+                # (a Yggdrasil target already stored as skip is not written again every minute)
                 await run_db(database.update_probe_target_result, rep["url"], "skip", None, error_msg)
             return
         status_str = check_status(is_up)  # "degraded" goes to the requesting peer in telemetry
@@ -5614,8 +5734,15 @@ async def check_group_task(group, semaphore, session=None):
             else:
                 is_up, error_msg = res
                 latency_ms = None
+            if is_up is None:
+                break
             if is_up:
                 break
+        if is_up is None:
+            # A retry found out that this node cannot check it (Yggdrasil not set up here): not a failure
+            _count_check(None, None, rep["url"])
+            logger.debug(redact_url(f"Check skipped: {rep['name'] or rep['url']} (id: {rep['id']}) in chat {rep['dc_chat_id']} ({error_msg})"))
+            return
 
     # Host Outage Protection: If check failed, verify host internet before marking DOWN
     if not is_up:
@@ -10158,6 +10285,7 @@ async def _fetch_html_title(url, timeout=TITLE_DEADLINE):
         async with asyncio.timeout(timeout):
             if not await _prewarm_target_dns(url, "http") or not is_safe_target_url(url, "http", resolve_dns=False):
                 return None
+            _guard_literal_host(url, None)   # an address in the URL bypasses the resolver (raises: no title)
             async with aiohttp.ClientSession(connector=_make_safe_connector(), headers={"User-Agent": USER_AGENT},
                                              timeout=aiohttp.ClientTimeout(total=timeout)) as session:
                 async with _safe_http_request(session, "GET", url) as response:
@@ -10372,7 +10500,8 @@ def ping_command(bot, accid, event):
                 elif "down" in peer_states:
                     headline, final_reaction = "🔴 **Target is DOWN** (from other regions)", "❌"
                 else:
-                    headline = "⚪ **Not checked**: no IPv6 connectivity here"
+                    headline = ("⚪ **Not checked**: Yggdrasil is not set up on this node" if details == YGG_UNAVAILABLE_MSG
+                                else "⚪ **Not checked**: no IPv6 connectivity here")
             else:
                 headline = f"{status_icon} **Target is {'UP' if is_up else 'DOWN'}**"
 
@@ -13185,9 +13314,13 @@ def handle_peer_check_resp(bot, accid, peer, chat_id, data, via="mail", *,
         latency_ms = None
     error_msg = str(error_msg)[:500] if error_msg else None
 
+    asked = _pending_peer_requests.get(req_id)
+    if asked is not None:
+        target_url = asked.get("url")   # what this node asked, not what the peer says it answered
     busy = _is_busy_result({"error_msg": error_msg})
     if (not busy and target_url and _valid_peer_fields(resp_data)
-            and is_safe_target_url(target_url, target_type(target_url))):
+            and (asked is None or _peer_can_check(peer, asked))
+            and is_safe_target_url(target_url, target_type(target_url), resolve_dns=asked is None)):
         database.save_peer_measurement(target_url, node_name, status, latency_ms, error_msg, int(time.time()),
                                        peer.get("fingerprint") or peer["email"])
 
@@ -13283,12 +13416,16 @@ def _apply_peer_metrics(peer, data, via, *, stamp=None):
 
     deadline = monotonic() + PEER_METRICS_BATCH_DEADLINE
     safe_metrics = []
+    peer_has_ygg = _peer_supports(peer, PEER_CAP_YGG)
+    peer_has_imaps = _peer_supports(peer, PEER_CAP_IMAPS_CHECK)
     for metric in metrics_list[:200]:
         if monotonic() >= deadline:
             break
         if (isinstance(metric, dict) and _valid_peer_fields(metric)
                 # A peer that never announced the capability cannot have checked this type: no vote
-                and (metric.get("type") != "imaps" or _peer_supports(peer, PEER_CAP_IMAPS_CHECK))
+                and (metric.get("type") != "imaps" or peer_has_imaps)
+                # Same for an address that only Yggdrasil reaches: a node without the overlay says nothing about it
+                and (peer_has_ygg or not _target_needs_ygg(metric))
                 # Format and literal addresses only, no DNS per metric: the probe resolves and validates the
                 # name at connect time, and a slow resolver must not drop the rest of the message
                 and is_safe_target_url(str(metric.get("url", "")), str(metric.get("type", "http")),

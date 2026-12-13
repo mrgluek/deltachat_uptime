@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.3"
+VERSION = "3.3.4"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -3282,7 +3282,7 @@ def _warn_ping_unavailable() -> None:
                        "(install iputils-ping, or allow the bot's group in net.ipv4.ping_group_range)")
 
 
-PING_UNRELIABLE_MSG = "Ping not reliable on this node (Docker Desktop drops ICMP replies)"
+PING_UNRELIABLE_MSG = "Ping not reliable on this node (ICMP replies do not arrive)"
 _ping_reliable = None
 
 
@@ -3299,13 +3299,97 @@ def ping_is_reliable() -> bool:
                 desktop = "linuxkit" in f.read().lower()
         except OSError:
             desktop = False
-        forced = os.environ.get("PING_ON_DOCKER_DESKTOP", "").strip().lower() in ("1", "true", "yes")
+        forced = _env_flag("PING_ON_DOCKER_DESKTOP")
         _ping_reliable = forced or not desktop
         if not _ping_reliable:
             logger.warning("Docker Desktop detected: ping targets are not checked on this node (it abstains "
                            "in votes), because its network proxy drops ICMP replies. "
                            "Set PING_ON_DOCKER_DESKTOP=1 to check them anyway.")
-    return _ping_reliable
+    if os.environ.get("PING_RELIABLE", "").strip().lower() in ("0", "false", "no"):
+        return False   # forced abstain, wins over everything
+    return _ping_reliable and _icmp_selftest_ok is not False
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+# Runtime ICMP self-test (3.3.4): a VM that is not "linuxkit" (Kiri, other Docker-like VMs on a Mac) can
+# still lose every echo while TCP, HTTP and DNS work, which made a burst of false DOWN on all ping targets.
+# One pass, three anchors, once per ICMP_SELFTEST_INTERVAL for the whole node (not per target): if no anchor
+# answers by ICMP but TCP to the same anchors works, ICMP is broken here and the node abstains on ping targets.
+ICMP_ANCHORS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
+ICMP_SELFTEST_INTERVAL = 720.0   # seconds between passes (12 min)
+_icmp_selftest_ok = None         # None: not run yet, True: ICMP answers, False: broken (abstain)
+_icmp_selftest_at = None         # monotonic time the last pass started
+_icmp_selftest_task = None
+_icmp_selftest_runs = 0
+
+
+async def _anchor_icmp_ok(ip: str) -> bool:
+    try:
+        rtts, _ = await ping_series(ip, count=2)
+    except FileNotFoundError:
+        return False
+    return bool(rtts)
+
+
+async def _anchor_tcp_ok(ip: str) -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(ip, 443), timeout=3.0)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    return True
+
+
+async def icmp_selftest_pass() -> bool | None:
+    """One pass over the anchors. True: some anchor answered ICMP. False: none did but TCP to an anchor
+    works (ICMP is broken here). None: nothing conclusive (no ICMP method at all, or the network is down)."""
+    if any(await asyncio.gather(*(_anchor_icmp_ok(ip) for ip in ICMP_ANCHORS))):
+        return True
+    if any(await asyncio.gather(*(_anchor_tcp_ok(ip) for ip in ICMP_ANCHORS))):
+        return False
+    return None
+
+
+async def _run_icmp_selftest() -> None:
+    global _icmp_selftest_ok, _icmp_selftest_runs
+    _icmp_selftest_runs += 1
+    try:
+        result = await icmp_selftest_pass()
+    except Exception as e:
+        logger.debug(f"ICMP self-test failed to run: {e}")
+        return
+    if result is None or result == _icmp_selftest_ok:
+        if result is True and _icmp_selftest_ok is None:
+            _icmp_selftest_ok = True
+        return
+    was = _icmp_selftest_ok
+    _icmp_selftest_ok = result
+    if result is False:
+        logger.warning("ICMP self-test: no echo reply from %s but TCP to them works: ping targets are not "
+                       "checked on this node (it abstains in votes) until ICMP answers again. "
+                       "PING_ON_DOCKER_DESKTOP=1 checks them anyway.", ", ".join(ICMP_ANCHORS))
+    elif was is False:
+        logger.warning("ICMP self-test: echo replies arrive again: ping targets are checked again on this node.")
+
+
+async def ensure_icmp_selftest() -> None:
+    """Called before a ping check. The first call (startup) waits for the pass, so the first burst of targets
+    does not run on a guess; later passes start in the background when the interval is over and nobody waits.
+    However many targets call this, a pass runs at most once per interval. Skipped when ping is forced on."""
+    global _icmp_selftest_at, _icmp_selftest_task
+    ping_is_reliable()   # loads the static (Docker Desktop) verdict
+    if _ping_reliable is False or _env_flag("PING_ON_DOCKER_DESKTOP") or os.environ.get("PING_RELIABLE", "").strip().lower() in ("0", "false", "no"):
+        return
+    now = time.monotonic()
+    if _icmp_selftest_task is None or _icmp_selftest_task.done():
+        if _icmp_selftest_at is None or now - _icmp_selftest_at >= ICMP_SELFTEST_INTERVAL:
+            _icmp_selftest_at = now
+            _icmp_selftest_task = asyncio.ensure_future(_run_icmp_selftest())
+    if _icmp_selftest_ok is None and _icmp_selftest_task is not None:
+        await asyncio.shield(_icmp_selftest_task)   # first answer only
 
 
 class PingSocketUnavailable(Exception):
@@ -4795,6 +4879,7 @@ async def _run_single_check(resource, session, keyword_error_limit):
             if not (_HOSTNAME_RE.match(host) or _ipv6_literal(host)):
                 return False, "Invalid hostname format", None
 
+            await ensure_icmp_selftest()
             if not ping_is_reliable():
                 return None, PING_UNRELIABLE_MSG, None  # abstain, like a node without ICMP
             # Ping the validated address itself so the ping tool cannot resolve to something else

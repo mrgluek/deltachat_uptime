@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -167,8 +168,11 @@ class TestPingSeries(unittest.TestCase):
         bot._ping_baseline_stored_at.clear()
         bot._path_traces.clear()
         bot._ping_bad_streaks.clear()
+        self.saved_selftest = (bot._icmp_selftest_ok, bot._icmp_selftest_at)
+        bot._icmp_selftest_ok, bot._icmp_selftest_at = True, time.monotonic()  # no ICMP self-test pass in these
 
     def tearDown(self):
+        bot._icmp_selftest_ok, bot._icmp_selftest_at = self.saved_selftest
         database.close_db()
         database.DB_PATH = self.orig_db
         for suffix in ["", "-wal", "-shm"]:

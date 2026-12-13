@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 import sys
 import socket
 import struct
@@ -186,8 +187,11 @@ class TestDnsPinning(unittest.TestCase):
 
     def setUp(self):
         bot._dns_cache.clear()
+        self._selftest = (bot._icmp_selftest_ok, bot._icmp_selftest_at)
+        bot._icmp_selftest_ok, bot._icmp_selftest_at = True, time.monotonic()  # no ICMP self-test pass here
 
     def tearDown(self):
+        bot._icmp_selftest_ok, bot._icmp_selftest_at = self._selftest
         bot._dns_cache.clear()
 
     def _ttl_left(self, host):

@@ -89,6 +89,10 @@ class TestUptimeBot(unittest.TestCase):
         database.close_db()
         database.DB_PATH = TEST_DB
         database.init_db()
+        self._selftest = (bot._icmp_selftest_ok, bot._icmp_selftest_at)
+        bot._icmp_selftest_ok, bot._icmp_selftest_at = True, time.monotonic()  # no ICMP self-test pass here
+        self.addCleanup(lambda: setattr(bot, "_icmp_selftest_ok", self._selftest[0]))
+        self.addCleanup(lambda: setattr(bot, "_icmp_selftest_at", self._selftest[1]))
         bot._chat_ping_anti_spam.clear()
         bot._command_windows.clear()
         bot._command_warnings.clear()

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.6] - 2026-12-18
+
+### Changed
+- **Core pin raised from `deltachat-rpc-server` 2.66.0 to 2.71.0** (`requirements.txt`, used by the Dockerfile and CI; there are no hashes and no other place that pins the core). 3.3.5 already reads the fields 2.71 removed (`show_padlock`, `is_encrypted`, `is_key_contact`) with a safe default, so this release changes only the pin.
+  - **Checked on the real 2.71.0 wheel.** The full test suite (including `test_rpc_methods`, which checks every `rpc.<method>` the bot calls against the core's OpenRPC schema) and a smoke run of the server with a throwaway account: `get_contact` and `get_basic_chat_info` carry none of the removed keys, `_is_key_contact` and `_peer_rt_chat_is_private` give the right answer on those payloads.
+  - **Rollout.** Core 2.71 migrates old address-only chats on the first start with the new binary: back up the account directory first. A rollback to 2.66 works at database level, but renamed chats stay renamed.
+
 ## [3.3.5] - 2026-12-18
 
 ### Fixed

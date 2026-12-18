@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.4"
+VERSION = "3.3.5"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -1016,7 +1016,7 @@ def _admin_contact_id(bot, accid):
     for cid in candidates:
         try:
             c = bot.rpc.get_contact(accid, cid)
-            if (_field(c, "address") or "").lower() != email or not _field(c, "is_key_contact", False):
+            if (_field(c, "address") or "").lower() != email or not _is_key_contact(c):
                 continue
             if fp and dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, cid, self_fp=self_fp) != fp:
                 continue  # same address, other key: not the admin
@@ -1039,7 +1039,7 @@ def _admin_contact_id(bot, accid):
                 continue  # already checked by address
             try:
                 c = bot.rpc.get_contact(accid, cid)
-                if not _field(c, "is_key_contact", False):
+                if not _is_key_contact(c):
                     continue
                 if dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, cid, self_fp=self_fp) == fp:
                     found = cid
@@ -1104,6 +1104,17 @@ PEER_CHAT_TRIM_CHUNK = 50
 
 def _field(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
+# Core 2.71 removed Message.show_padlock, BasicChat/FullChat.is_encrypted and Contact.is_key_contact:
+# it delivers only end-to-end encrypted messages and has only key contacts. Cores up to 2.70 still send
+# the fields. So a missing field means "yes" and only an explicit False means "no".
+def _msg_encrypted(msg) -> bool:
+    return _field(msg, "show_padlock", True) is not False
+
+
+def _is_key_contact(contact) -> bool:
+    return _field(contact, "is_key_contact", True) is not False
 
 
 def chat_send_state(bot, accid, chat_id: int) -> tuple[str | None, str]:
@@ -4009,7 +4020,7 @@ def _get_verified_peer_for_msg(bot, accid, msg, is_private_chat: bool = True, *,
     if not sender_addr:
         return None, ""
 
-    encrypted = bool(getattr(msg, "show_padlock", False))
+    encrypted = _msg_encrypted(msg)
     fp = _get_peer_fingerprint(bot, accid, msg.from_id, sender_addr) if encrypted else None
 
     peer = database.get_peer_by_fingerprint(fp) if fp else None
@@ -4067,7 +4078,7 @@ def _is_trusted_peer_msg(msg, peer: dict | None, is_private_chat: bool) -> bool:
     """Peer data messages are only accepted from a configured peer, in a 1:1 chat, end-to-end encrypted."""
     if not peer or not is_private_chat:
         return False
-    if not getattr(msg, "show_padlock", False):
+    if not _msg_encrypted(msg):
         logger.warning(f"Dropping unencrypted peer protocol message from {peer.get('email')}")
         return False
     return True
@@ -4110,7 +4121,7 @@ def _is_dc_admin(bot, accid, contact_id, chat_id: int = None, *, msg=None):
     first encrypted message from that address is bound as the admin's key and the admin is told.
     Callers without a message (msg=None) are refused."""
     try:
-        if msg is None or not getattr(msg, "show_padlock", False):
+        if msg is None or not _msg_encrypted(msg):
             return False
         contact = None
         try:
@@ -9940,7 +9951,7 @@ async def _peer_rt_loop():
 
 def _peer_rt_chat_is_private(bot, accid, chat_id):
     chat = bot.rpc.get_basic_chat_info(accid, chat_id)
-    return (_field(chat, "chat_type") == "Single" and _field(chat, "is_encrypted") is True
+    return (_field(chat, "chat_type") == "Single" and _field(chat, "is_encrypted") is not False
             and not _field(chat, "is_self_talk") and not _field(chat, "is_contact_request"))
 
 
@@ -12626,7 +12637,7 @@ def invitepeer_command(bot, accid, event):
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
                 text="Use this command in a private chat with the bot."))
             return
-        if not getattr(msg, "show_padlock", False):
+        if not _msg_encrypted(msg):
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
                 text="Use this command in an encrypted private chat with the bot."))
             return
@@ -13679,7 +13690,7 @@ def _process_source_frame(bot, accid, msg, text, kind) -> bool:
         return False  # a group message: not ours
     if sources.frame_too_big(text) or kind not in ("HELLO", "VERDICT_REQ"):
         return True
-    if not getattr(msg, "show_padlock", False):
+    if not _msg_encrypted(msg):
         return True  # encrypted only
     if known is None and not _source_limiter.allow_unbound():
         return True
@@ -13846,7 +13857,7 @@ def invitesource_command(bot, accid, event):
         if not chat_info or not is_single_chat(chat_info):
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Use this command in a private chat with the bot."))
             return
-        if not getattr(msg, "show_padlock", False):
+        if not _msg_encrypted(msg):
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Use this command in an encrypted private chat with the bot."))
             return
         qr_link = bot.rpc.get_chat_securejoin_qr_code(accid, None)
@@ -13990,7 +14001,7 @@ def on_new_message(bot, accid, event):
                     logger.warning(f"Ignoring peer HELLO from unknown sender {sender_addr} without a valid invite token")
                     return
                 # Bind the key right away if the handshake is encrypted (it is after SecureJoin)
-                fp = _get_peer_fingerprint(bot, accid, msg.from_id, sender_addr) if getattr(msg, "show_padlock", False) else None
+                fp = _get_peer_fingerprint(bot, accid, msg.from_id, sender_addr) if _msg_encrypted(msg) else None
                 if fp and database.normalize_fingerprint(fp) in _source_rows():
                     logger.warning(f"Ignoring peer HELLO from {sender_addr}: its key is a bound source")
                     return
@@ -14005,7 +14016,7 @@ def on_new_message(bot, accid, event):
                     ), async_event_loop)
             else:
                 # An unencrypted HELLO matched by address alone must not move the peer's chat
-                moved = {"chat_id": msg.chat_id} if getattr(msg, "show_padlock", False) else {}
+                moved = {"chat_id": msg.chat_id} if _msg_encrypted(msg) else {}
                 database.add_or_update_peer(peer["email"], last_seen=int(time.time()), **moved)
             _record_peer_activity(peer["email"] if peer else sender_addr)
 
@@ -14039,7 +14050,7 @@ def on_new_message(bot, accid, event):
                 logger.warning(f"Ignoring peer HELLO_ACK from unknown sender {sender_addr or msg.from_id}")
                 return
             # An unencrypted ACK matched by address alone must not move the peer's chat (as for HELLO)
-            moved = {"chat_id": msg.chat_id} if getattr(msg, "show_padlock", False) else {}
+            moved = {"chat_id": msg.chat_id} if _msg_encrypted(msg) else {}
             database.add_or_update_peer(peer["email"], last_seen=int(time.time()), **moved)
             _record_peer_activity(peer["email"])
             _note_peer_announcement(peer, ack_data,

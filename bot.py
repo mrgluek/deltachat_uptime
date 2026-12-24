@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.6"
+VERSION = "3.3.7"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -117,14 +117,38 @@ _PEER_MAIL_KINDS = frozenset((
 )) | _PEER_RT_MAIL_KINDS
 
 
+_PEER_FRAME_MARKERS = {
+    ("UPTIME_BOT_SYNC_DATA" if kind == "BOT_SYNC_DATA" else f"UPTIME_PEER_{kind}"): kind for kind in _PEER_MAIL_KINDS
+}
+_PEER_FRAME_START = re.compile(r"\[(UPTIME_[A-Z_]+)\]")
+SYNC_HEADER = "🔄 **Uptime Bot Synchronization**"  # /sync writes its readable list between this and the block
+
+
+def _peer_frame(text: str) -> tuple[str | None, str]:
+    """(kind, payload) of a peer or sync mail, else (None, ""). The text starts with the frame's marker and
+    ends with its closing one; a /sync reply may start with SYNC_HEADER and ends with its block."""
+    text = text.strip()
+    listed = text.startswith(SYNC_HEADER + "\n")
+    if listed:
+        # The block's JSON is one line, so the last marker line is the block's own.
+        at = text.rfind("\n[UPTIME_BOT_SYNC_DATA]\n")
+        text = text[at + 1:] if at >= 0 else ""
+    match = _PEER_FRAME_START.match(text)
+    if match and (kind := _PEER_FRAME_MARKERS.get(match.group(1))):
+        close = f"[/{match.group(1)}]"
+        if text.endswith(close):
+            return kind, text[match.end():-len(close)].strip()
+    return None, ""
+
+
 def _peer_message_kind(text: str) -> str | None:
-    for match in _PROTOCOL_MARKER.finditer(text):
-        marker = match.group(1)
-        if marker.startswith("UPTIME_"):
-            kind = marker.removeprefix("UPTIME_").removeprefix("PEER_").removesuffix("]")
-            if kind in _PEER_MAIL_KINDS and text.find("[/" + marker, match.end()) != -1:
-                return kind
-    return None
+    return _peer_frame(text)[0]
+
+
+def _frame_json(payload) -> str:
+    """JSON for a mail frame. Marker text in a string value is written as a JSON escape and decodes to the
+    same value."""
+    return json.dumps(payload).replace("[UPTIME_", "\\u005bUPTIME_").replace("[/UPTIME_", "\\u005b/UPTIME_")
 
 
 def _count_peer_text(text: str | None, direction: str):
@@ -9233,7 +9257,7 @@ def _send_peer_mail(peer, kind, payload, *, priority, expires_in, label, key, ma
         text = payload
     else:
         marker = f"UPTIME_PEER_{kind}"
-        text = f"[{marker}]\n{json.dumps(payload)}\n[/{marker}]"
+        text = f"[{marker}]\n{_frame_json(payload)}\n[/{marker}]"
     message = MsgData(text=text)
     if (kind != "METRICS" and isinstance(payload, dict)
             and payload.get("caps") in (OWN_PEER_CAPS, [*OWN_PEER_CAPS, PEER_CAP_RT])):
@@ -9245,7 +9269,7 @@ def _send_peer_mail(peer, kind, payload, *, priority, expires_in, label, key, ma
             current = database.get_peer_by_chat_id(peer.chat_id) if flag != "off" else None
             caps = _own_peer_caps(current, flag=flag) if current else OWN_PEER_CAPS
             if caps != payload["caps"]:
-                message.text = f"[{marker}]\n{json.dumps(dict(payload, caps=caps))}\n[/{marker}]"
+                message.text = f"[{marker}]\n{_frame_json(dict(payload, caps=caps))}\n[/{marker}]"
             if start:
                 start()
     if peer.securejoin_hello:
@@ -11558,14 +11582,15 @@ def sync_command(bot, accid, event):
             "interval": r.get("interval", 60)
         })
 
-    sync_data = json.dumps(sync_list)
+    sync_data = _frame_json(sync_list)
     reply = (
-        "🔄 **Uptime Bot Synchronization**\n"
+        f"{SYNC_HEADER}\n"
         "Here are the resources monitored by this bot instance:\n\n"
     )
     if sync_list:
         for r in sync_list:
-            reply += f"• `{r['url']}` ({r['name']}) [{r['type'].upper()}]\n"
+            line = f"• `{r['url']}` ({r['name']}) [{r['type'].upper()}]"
+            reply += _PROTOCOL_MARKER.sub(r"［\1", line) + "\n"
     else:
         reply += "_No resources monitored._\n"
 
@@ -13552,15 +13577,9 @@ def _apply_peer_metrics(peer, data, via, *, stamp=None):
 def _handle_sync_data(bot, accid, event):
     """Monitors sent by another bot with /sync. Same per-sender command budget as a command."""
     msg = event.msg
-    text = (msg.text or "").strip()
+    json_str = _peer_frame(msg.text or "")[1]
     sender, is_admin = _monitor_sender(bot, accid, msg)
     try:
-        start_idx = text.find("[UPTIME_BOT_SYNC_DATA]") + len("[UPTIME_BOT_SYNC_DATA]")
-        end_idx = text.find("[/UPTIME_BOT_SYNC_DATA]")
-        if end_idx - start_idx > SYNC_MAX_BYTES:
-            logger.warning("[SYNC RECEIVE] Payload exceeds 64 KB. Ignoring.")
-            return
-        json_str = text[start_idx:end_idx].strip()
         if len(json_str.encode("utf-8")) > SYNC_MAX_BYTES:
             logger.warning("[SYNC RECEIVE] Payload exceeds 64 KB. Ignoring.")
             return
@@ -13963,7 +13982,8 @@ def on_new_message(bot, accid, event):
         logger.warning("Peer protocol payload exceeds byte limit; ignoring")
         return
 
-    if "[UPTIME_BOT_SYNC_DATA]" in text and "[/UPTIME_BOT_SYNC_DATA]" in text:
+    frame, body = _peer_frame(text)
+    if frame == "BOT_SYNC_DATA":
         _handle_sync_data(bot, accid, event)
         return
 
@@ -13976,14 +13996,12 @@ def on_new_message(bot, accid, event):
         is_private_chat = True
 
     # 1. Peer Handshake: HELLO
-    if "[UPTIME_PEER_HELLO]" in text and "[/UPTIME_PEER_HELLO]" in text:
+    if frame == "HELLO":
         try:
-            start_idx = text.find("[UPTIME_PEER_HELLO]") + len("[UPTIME_PEER_HELLO]")
-            end_idx = text.find("[/UPTIME_PEER_HELLO]")
-            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+            if len(body) > PEER_SMALL_MAX_BYTES:
                 logger.warning("Peer HELLO payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
                 return
-            hello_data = json.loads(text[start_idx:end_idx].strip())
+            hello_data = json.loads(body)
             if not isinstance(hello_data, dict):
                 return
             peer_node = str(hello_data.get("node_name") or "Remote-Node").strip()[:64]
@@ -14035,14 +14053,12 @@ def on_new_message(bot, accid, event):
         return
 
     # 2. Peer Handshake: HELLO_ACK (only from bots this node added itself)
-    if "[UPTIME_PEER_HELLO_ACK]" in text and "[/UPTIME_PEER_HELLO_ACK]" in text:
+    if frame == "HELLO_ACK":
         try:
-            start_idx = text.find("[UPTIME_PEER_HELLO_ACK]") + len("[UPTIME_PEER_HELLO_ACK]")
-            end_idx = text.find("[/UPTIME_PEER_HELLO_ACK]")
-            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+            if len(body) > PEER_SMALL_MAX_BYTES:
                 logger.warning("Peer HELLO_ACK payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
                 return
-            ack_data = json.loads(text[start_idx:end_idx].strip())
+            ack_data = json.loads(body)
             if not isinstance(ack_data, dict):
                 return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
@@ -14060,14 +14076,12 @@ def on_new_message(bot, accid, event):
         return
 
     # 3. Peer Cross-Check Request (Instant verification)
-    if "[UPTIME_PEER_CHECK_REQ]" in text and "[/UPTIME_PEER_CHECK_REQ]" in text:
+    if frame == "CHECK_REQ":
         try:
-            start_idx = text.find("[UPTIME_PEER_CHECK_REQ]") + len("[UPTIME_PEER_CHECK_REQ]")
-            end_idx = text.find("[/UPTIME_PEER_CHECK_REQ]")
-            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+            if len(body) > PEER_SMALL_MAX_BYTES:
                 logger.warning("Peer CHECK_REQ payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
                 return
-            req_data = json.loads(text[start_idx:end_idx].strip())
+            req_data = json.loads(body)
             req_data.get("req_id")  # Preserve the pre-verification error for non-object JSON.
 
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
@@ -14081,50 +14095,44 @@ def on_new_message(bot, accid, event):
 
     # 4. Peer Cross-Check Response
     # 3b. Batched cross-check request: several targets in one message, answered in one message
-    if "[UPTIME_PEER_CHECK_BATCH_REQ]" in text and "[/UPTIME_PEER_CHECK_BATCH_REQ]" in text:
+    if frame == "CHECK_BATCH_REQ":
         try:
-            start_idx = text.find("[UPTIME_PEER_CHECK_BATCH_REQ]") + len("[UPTIME_PEER_CHECK_BATCH_REQ]")
-            end_idx = text.find("[/UPTIME_PEER_CHECK_BATCH_REQ]")
-            if end_idx - start_idx > PEER_BATCH_MAX_BYTES:
+            if len(body) > PEER_BATCH_MAX_BYTES:
                 logger.warning("Peer CHECK_BATCH_REQ payload exceeds %d bytes; ignoring", PEER_BATCH_MAX_BYTES)
                 return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping batch check request from untrusted sender {sender_addr or msg.from_id} in chat {msg.chat_id}")
                 return
-            req_data = json.loads(text[start_idx:end_idx].strip())  # only after the sender is verified
+            req_data = json.loads(body)  # only after the sender is verified
             handle_peer_check_batch_req(bot, accid, peer, msg.chat_id, req_data, stamp=stamp)
         except Exception as e:
             logger.error(f"Error processing peer batch check request: {e}")
         return
 
     # 4b. Batched cross-check response
-    if "[UPTIME_PEER_CHECK_BATCH_RESP]" in text and "[/UPTIME_PEER_CHECK_BATCH_RESP]" in text:
+    if frame == "CHECK_BATCH_RESP":
         try:
-            start_idx = text.find("[UPTIME_PEER_CHECK_BATCH_RESP]") + len("[UPTIME_PEER_CHECK_BATCH_RESP]")
-            end_idx = text.find("[/UPTIME_PEER_CHECK_BATCH_RESP]")
-            if end_idx - start_idx > PEER_BATCH_MAX_BYTES:
+            if len(body) > PEER_BATCH_MAX_BYTES:
                 logger.warning("Peer CHECK_BATCH_RESP payload exceeds %d bytes; ignoring", PEER_BATCH_MAX_BYTES)
                 return
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping batch check response from untrusted sender {sender_addr or msg.from_id}")
                 return
-            resp_data = json.loads(text[start_idx:end_idx].strip())  # only after the sender is verified
+            resp_data = json.loads(body)  # only after the sender is verified
             handle_peer_check_batch_resp(bot, accid, peer, msg.chat_id, resp_data, sender_addr=sender_addr,
                                          arrived_at=arrived_at, stamp=stamp)
         except Exception as e:
             logger.error(f"Error handling peer batch check response: {e}")
         return
 
-    if "[UPTIME_PEER_CHECK_RESP]" in text and "[/UPTIME_PEER_CHECK_RESP]" in text:
+    if frame == "CHECK_RESP":
         try:
-            start_idx = text.find("[UPTIME_PEER_CHECK_RESP]") + len("[UPTIME_PEER_CHECK_RESP]")
-            end_idx = text.find("[/UPTIME_PEER_CHECK_RESP]")
-            if end_idx - start_idx > PEER_SMALL_MAX_BYTES:
+            if len(body) > PEER_SMALL_MAX_BYTES:
                 logger.warning("Peer CHECK_RESP payload exceeds %d bytes; ignoring", PEER_SMALL_MAX_BYTES)
                 return
-            resp_data = json.loads(text[start_idx:end_idx].strip())
+            resp_data = json.loads(body)
             resp_data.get("req_id")  # Preserve the pre-verification error for non-object JSON.
 
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
@@ -14138,15 +14146,13 @@ def on_new_message(bot, accid, event):
         return
 
     # 5. Peer Telemetry Batch
-    if "[UPTIME_PEER_METRICS]" in text and "[/UPTIME_PEER_METRICS]" in text:
+    if frame == "METRICS":
         try:
-            start_idx = text.find("[UPTIME_PEER_METRICS]") + len("[UPTIME_PEER_METRICS]")
-            end_idx = text.find("[/UPTIME_PEER_METRICS]")
             peer, sender_addr = _get_verified_peer_for_msg(bot, accid, msg, is_private_chat)
             if not _is_trusted_peer_msg(msg, peer, is_private_chat):
                 logger.warning(f"Dropping telemetry from untrusted sender {sender_addr or msg.from_id}")
                 return
-            handle_peer_metrics(bot, accid, peer, msg.chat_id, text[start_idx:end_idx].strip(), stamp=stamp)
+            handle_peer_metrics(bot, accid, peer, msg.chat_id, body, stamp=stamp)
         except Exception as e:
             logger.error(f"Error handling peer metrics: {e}")
         return

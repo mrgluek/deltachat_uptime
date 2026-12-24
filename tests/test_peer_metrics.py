@@ -50,7 +50,7 @@ class TestPeerMetrics(unittest.TestCase):
                      "METRICS", "HELLO", "HELLO_ACK", "BOT_SYNC_DATA"):
             with self.subTest(kind=kind):
                 self.assertEqual(bot._peer_message_kind(message(kind)), kind)
-        self.assertEqual(bot._peer_message_kind("Sync instructions\n" + message("BOT_SYNC_DATA")), "BOT_SYNC_DATA")
+        self.assertEqual(bot._peer_message_kind(f"{bot.SYNC_HEADER}\nlist\n\n" + message("BOT_SYNC_DATA")), "BOT_SYNC_DATA")
         for text in ("chat", "[/UPTIME_PEER_HELLO]", "［UPTIME_PEER_HELLO]", "[UPTIME_PEER_HELLO]", message("BOGUS")):
             self.assertIsNone(bot._peer_message_kind(text))
 

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.7] - 2026-12-24
+
+### Changed
+- **Peer and sync mail parsing.** A frame is read by its outer markers; a `/sync` reply keeps its header and list in front of the block. The format on the wire is the same, so nodes on 3.3.6 and older work with this one in both directions. No new settings, database changes or calls per message; parsing before the handler takes 0.5 µs for an ordinary message (was 1.6) and 18 µs for a 150 KB telemetry mail (was 166), measured on a laptop.
+
 ## [3.3.6] - 2026-12-18
 
 ### Changed

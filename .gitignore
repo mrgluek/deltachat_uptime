@@ -9,3 +9,6 @@ data/
 *.db-shm
 .env.local
 *.log
+.deployed_commit
+*.log.*
+nohup.out

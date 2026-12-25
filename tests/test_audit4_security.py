@@ -136,7 +136,8 @@ class TestAuditSecurity(unittest.TestCase):
         client, event = self.sender("attacker@example.org")
         for settings in ({"ADMIN_DC_EMAIL": " Owner@Example.org "},
                          {"ADMIN_DC_FINGERPRINT": self.FP}):
-            with self.subTest(settings=settings), patch.dict(os.environ, settings):
+            with self.subTest(settings=settings), patch.dict(os.environ, settings), \
+                    patch.object(bot, "_sender_key", return_value="attacker@example.org"):  # its own lookups aside
                 bot.initadmin_command(client, 1, event)
                 self.assertIn("Admin is already set", client.rpc.send_msg.call_args.args[2].text)
                 self.assertFalse(database.claim_admin("attacker@example.org"))

@@ -302,11 +302,24 @@ COMMANDS_PER_MINUTE = 30
 COMMAND_MAX_KEYS = 10000
 _command_windows = collections.OrderedDict()
 _command_warnings = collections.OrderedDict()
+# One person (key fingerprint) over all chats: below the total, so that one person cannot use it up.
+COMMANDS_PER_SENDER_PER_MINUTE = max(1, int(os.environ.get("COMMANDS_PER_SENDER_PER_MINUTE", "40")))
+_command_sender_windows = collections.OrderedDict()
 # All non-admin senders and chats together. Replies share one paced outbox with peer votes and telemetry.
 COMMANDS_PER_MINUTE_TOTAL = max(1, int(os.environ.get("COMMANDS_PER_MINUTE_TOTAL", "60")))
 _command_total = collections.deque()  # at most COMMANDS_PER_MINUTE_TOTAL timestamps
 _command_total_warned = float("-inf")
 _command_lock = threading.Lock()
+
+
+def _sender_key(bot, accid, msg) -> str | None:
+    """The person behind a message: their key fingerprint, or their address when no key is readable.
+    Never the contact id (one person can be several contacts)."""
+    if _msg_encrypted(msg):
+        fp = _get_contact_fingerprint(bot, accid, msg.from_id)
+        if isinstance(fp, str) and fp:
+            return fp.upper()
+    return _monitor_sender_address(bot, accid, msg)
 
 
 def command_budget(handler):
@@ -316,12 +329,14 @@ def command_budget(handler):
         if _is_dc_admin(bot, accid, msg.from_id, msg=msg):
             return handler(bot, accid, event)
         global _command_total_warned
+        person = _sender_key(bot, accid, msg) or ""  # "": everyone who cannot be identified shares one budget
         now = time.monotonic()
-        key = (accid, msg.chat_id, msg.from_id)
+        key = (accid, msg.chat_id, person)
         chat = (accid, msg.chat_id)
+        sender = (accid, person)
         total_reached = False
         with _command_lock:
-            for entries in (_command_windows, _command_warnings):
+            for entries in (_command_windows, _command_sender_windows, _command_warnings):
                 while entries:
                     first, value = next(iter(entries.items()))
                     stamp = value[-1] if isinstance(value, collections.deque) else value
@@ -331,11 +346,19 @@ def command_budget(handler):
             window = _command_windows.pop(key, collections.deque())
             while window and now - window[0] >= 60:
                 window.popleft()
-            allowed = len(window) < COMMANDS_PER_MINUTE
-            warn = not allowed and now - _command_warnings.get(chat, float("-inf")) >= 60
+            if not _command_windows and not window:
+                # No sender is being counted, so nothing is left in the other counts either
+                _command_total.clear()
+                _command_sender_windows.clear()
+            own = _command_sender_windows.pop(sender, collections.deque())
+            while own and now - own[0] >= 60:
+                own.popleft()
+            in_chat = len(window) < COMMANDS_PER_MINUTE
+            allowed = in_chat and len(own) < COMMANDS_PER_SENDER_PER_MINUTE
+            # One warning a minute per chat for the chat's limit, per person for the limit over all chats
+            warned = sender if in_chat else chat
+            warn = not allowed and now - _command_warnings.get(warned, float("-inf")) >= 60
             if allowed:
-                if not _command_windows and not window:
-                    _command_total.clear()  # no sender is being counted, so nothing is left in the total
                 while _command_total and now - _command_total[0] >= 60:
                     _command_total.popleft()
                 if len(_command_total) >= COMMANDS_PER_MINUTE_TOTAL:
@@ -345,17 +368,22 @@ def command_budget(handler):
                 else:
                     _command_total.append(now)
                     window.append(now)
+                    own.append(now)
             if window:
                 _command_windows[key] = window
+            if own:
+                _command_sender_windows[sender] = own
             if warn:
-                _command_warnings[chat] = now
+                _command_warnings[warned] = now
         if total_reached:
             logger.warning("Command limit for all senders reached (%s a minute); further commands are dropped",
                            COMMANDS_PER_MINUTE_TOTAL)
         if allowed:
             return handler(bot, accid, event)
         if warn:
-            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Slow down: at most 30 commands per minute per sender in this chat."))
+            limit = (f"{COMMANDS_PER_SENDER_PER_MINUTE} commands per minute per person over all chats" if in_chat
+                     else f"{COMMANDS_PER_MINUTE} commands per minute per sender in this chat")
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"Slow down: at most {limit}."))
     return guarded
 
 
@@ -10610,15 +10638,6 @@ _ping_sender_windows = collections.OrderedDict()  # key fingerprint (else addres
 _PING_SENDER_MAX_KEYS = 10000
 
 
-def _ping_sender_key(bot, accid, msg) -> str | None:
-    """The person behind a message: their key fingerprint, or their address when no key is readable."""
-    if _msg_encrypted(msg):
-        fp = _get_contact_fingerprint(bot, accid, msg.from_id)
-        if isinstance(fp, str) and fp:
-            return fp.upper()
-    return _monitor_sender_address(bot, accid, msg)
-
-
 def _ping_sender_allowed(key: str | None, now: float) -> bool:
     if not key:
         return True  # nobody to count for; the chat cooldown still applies
@@ -10649,7 +10668,7 @@ def ping_command(bot, accid, event):
                 text=f"⏳ Please wait {remaining}s before running another diagnostic check."
             ))
             return
-        if not _ping_sender_allowed(_ping_sender_key(bot, accid, msg), now):
+        if not _ping_sender_allowed(_sender_key(bot, accid, msg), now):
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
                 text=f"⏳ At most {PINGS_PER_SENDER_PER_MINUTE} diagnostic checks a minute per person. Please wait."
             ))
@@ -11254,10 +11273,11 @@ def pause_command(bot, accid, event):
         database.set_resource_maintenance(msg.chat_id, r["id"], until_ts)
         paused_names.append(f"• `ID: {r['id']}` **{r['name']}** (`{r['url']}`)")
         
+    capped_note = f"\n\nℹ️ The duration was capped at {MAX_PAUSE_SECONDS // 86400} days." if capped else ""
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
         text=f"⏸️ **Maintenance Mode Enabled** (active for `{dur_str}`, until `{until_dt_str} UTC`):\n\n" +
              "\n".join(paused_names) +
-             "\n\n_Outage alerts will be suppressed until maintenance expires, or use `/resume`._"
+             "\n\n_Outage alerts will be suppressed until maintenance expires, or use `/resume`._" + capped_note
     ))
 
 @dc_cli.on(events.NewMessage(command="/resume"))

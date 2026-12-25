@@ -38,6 +38,7 @@ class DatabaseCase(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(bot, '_is_dc_admin', return_value=False))
+        self.stack.enter_context(patch.object(bot, '_sender_key', side_effect=lambda b, a, msg: f'key{msg.from_id}'))
         self.send = self.stack.enter_context(patch.object(bot, '_dc_send_msg_with_stats'))
 
     def tearDown(self):

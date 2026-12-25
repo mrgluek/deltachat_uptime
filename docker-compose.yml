@@ -59,6 +59,7 @@ services:
       - ADMIN_DC_FINGERPRINT
       - INITADMIN_REQUIRE_CODE=${INITADMIN_REQUIRE_CODE:-0}
       - COMMANDS_PER_MINUTE_TOTAL=${COMMANDS_PER_MINUTE_TOTAL:-60}
+      - COMMANDS_PER_SENDER_PER_MINUTE=${COMMANDS_PER_SENDER_PER_MINUTE:-40}
       - PINGS_PER_SENDER_PER_MINUTE=${PINGS_PER_SENDER_PER_MINUTE:-8}
     # CPU cap: 1 core by default, because Docker refuses a cap above the number of cores of the
     # host. On a host with 2 or more cores set UPTIME_CPUS=2 in .env (de2 runs with 2: at 1 core

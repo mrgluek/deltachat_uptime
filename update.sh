@@ -93,6 +93,10 @@ fi
 
 REMOTE=$(git rev-parse "$TARGET^{commit}")
 LOCAL=$(git rev-parse HEAD)
+# The commit of the last build that came up. HEAD moves before the build, so after a failed one it is
+# ahead of what runs: only this file says that a release is deployed.
+DEPLOYED_FILE=.deployed_commit
+DEPLOYED=$(cat "$DEPLOYED_FILE" 2>/dev/null || true)
 
 FORCE=false
 if [ "$1" = "-f" ] || [ "$1" = "--force" ]; then
@@ -116,8 +120,8 @@ verify_target() {
     fi
 }
 
-if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
-    if [ -n "$UPDATE_ALLOWED_SIGNERS" ] && [ "$LOCAL" != "$REMOTE" ] && [ "$FORCE" != true ]; then
+if [ "$LOCAL" != "$REMOTE" ] || [ "$DEPLOYED" != "$REMOTE" ] || [ "$FORCE" = true ]; then
+    if [ -n "$UPDATE_ALLOWED_SIGNERS" ] && [ "$FORCE" != true ]; then
         verify_target
     fi
     if [ "$FORCE" = true ]; then
@@ -127,6 +131,7 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
         git reset --hard "$REMOTE"
     fi
     docker compose up -d --build
+    git rev-parse HEAD > "$DEPLOYED_FILE"
     docker image prune -f
     echo "✅ Operation completed: $(git describe --tags --always)."
 else

@@ -11,3 +11,6 @@ tests/
 .git
 .env.local
 *.log
+.deployed_commit
+*.log.*
+nohup.out

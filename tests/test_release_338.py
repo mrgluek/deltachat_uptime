@@ -94,6 +94,7 @@ class TestCommandBudgets(DbCase):
 
     def test_all_senders_together_have_a_budget(self):
         self.assertEqual(bot.COMMANDS_PER_MINUTE_TOTAL, 60)
+        self.enterContext(patch.object(bot, "_sender_key", side_effect=lambda b, a, msg: f"key{msg.from_id}", create=True))
         calls = []
         handler = bot.command_budget(lambda b, a, e: calls.append(e.msg.from_id))
         with patch.object(bot.time, "monotonic", return_value=1000.0) as clock:
@@ -108,6 +109,51 @@ class TestCommandBudgets(DbCase):
             clock.return_value = 1060.0
             handler(self.client, 1, self.event(chat_id=50, from_id=50))
             self.assertEqual(len(calls), 62)
+
+    def keys(self, by_contact):
+        """Real identification over stubbed core answers: contact id -> key fingerprint."""
+        self.enterContext(patch.object(bot, "_get_contact_fingerprint",
+                                       side_effect=lambda b, a, c, contact=None: by_contact.get(c)))
+        self.enterContext(patch.object(bot, "_monitor_sender_address", return_value=None))
+
+    def run_commands(self, handler, calls, count, **event):
+        before = len(calls)
+        for _ in range(count):
+            handler(self.client, 1, self.event(**event))
+        return len(calls) - before
+
+    def test_one_person_cannot_use_up_the_total(self):
+        self.assertEqual(bot.COMMANDS_PER_SENDER_PER_MINUTE, 40)
+        self.assertLess(bot.COMMANDS_PER_SENDER_PER_MINUTE, bot.COMMANDS_PER_MINUTE_TOTAL)
+        self.keys({42: FP_A, 43: FP_A, 44: FP_B})
+        calls = []
+        handler = bot.command_budget(lambda b, a, e: calls.append(1))
+        with patch.object(bot.time, "monotonic", return_value=1000.0) as clock:
+            self.assertEqual(self.run_commands(handler, calls, 30, chat_id=1, from_id=42), 30)
+            self.assertEqual(self.run_commands(handler, calls, 30, chat_id=2, from_id=43), 10)  # the same key
+            for chat in range(3, 30):
+                self.assertEqual(self.run_commands(handler, calls, 1, chat_id=chat, from_id=42), 0)
+            self.assertEqual([r for r in self.replies() if "over all chats" in r],
+                             ["Slow down: at most 40 commands per minute per person over all chats."])
+            self.assertEqual(self.run_commands(handler, calls, 30, chat_id=2, from_id=44), 20)  # what is left
+            clock.return_value = 1060.0
+            self.assertEqual(self.run_commands(handler, calls, 1, chat_id=1, from_id=42), 1)
+
+    def test_the_chat_limit_follows_the_key_not_the_contact(self):
+        self.keys({42: FP_A, 43: FP_A})
+        calls = []
+        handler = bot.command_budget(lambda b, a, e: calls.append(1))
+        self.assertEqual(self.run_commands(handler, calls, 20, chat_id=1, from_id=42), 20)
+        self.assertEqual(self.run_commands(handler, calls, 20, chat_id=1, from_id=43), 10)
+        self.assertIn("per sender in this chat", self.replies()[-1])
+
+    def test_senders_without_an_identity_share_one_budget(self):
+        self.keys({})
+        calls = []
+        handler = bot.command_budget(lambda b, a, e: calls.append(1))
+        for chat in range(50):
+            handler(self.client, 1, self.event(chat_id=chat, from_id=100 + chat))
+        self.assertEqual(len(calls), bot.COMMANDS_PER_SENDER_PER_MINUTE)
 
     def test_ping_budget_follows_the_key_over_chats(self):
         self.assertEqual(bot.PINGS_PER_SENDER_PER_MINUTE, 8)
@@ -237,6 +283,52 @@ class TestRealtimeFrames(DbCase):
         self.assertEqual(len(opened), 0)
         self.assertLessEqual(len(bot._realtime_buckets), bot._REALTIME_BUCKETS_MAX)
 
+    def test_each_app_message_has_a_frame_budget(self):
+        self.assertEqual((bot.REALTIME_FRAME_BURST, bot.REALTIME_FRAMES_PER_SECOND), (20, 2.0))
+        with patch.object(bot.time, "monotonic", return_value=500.0) as clock, \
+                patch.object(bot, "_realtime_chat_for_msg", return_value=None) as looked_up:
+            for _ in range(200):
+                self.frame(10_001, "ping")
+            self.assertEqual(looked_up.call_count, 20)  # over the budget a frame is dropped before any lookup
+            self.frame(10_002, "ping")
+            self.assertEqual(looked_up.call_count, 21)
+            clock.return_value = 501.0
+            for _ in range(200):
+                self.frame(10_001, "ping")
+            self.assertEqual(looked_up.call_count, 23)
+
+    def test_a_new_app_message_is_known_at_once(self):
+        self.enterContext(patch.object(bot, "build_status_xdc", return_value="status.xdc"))
+        self.enterContext(patch.object(bot, "dc_outbox", MagicMock()))
+        self.rpc.get_existing_msg_ids.return_value = []   # the old app message is gone: a new one is posted
+        self.rpc.send_msg.return_value = 77_000
+        joined = self.enterContext(patch.object(bot, "_realtime_join"))
+        with patch.object(bot.time, "monotonic", return_value=500.0):
+            self.frame(10_001)
+            self.assertEqual(joined.call_count, 1)
+            bot._deliver_status_app(1, self.client, 1)
+            self.assertEqual(database.get_chat_webxdc(1)["webxdc_msg_id"], 77_000)
+            self.frame(10_001)
+            self.assertEqual(joined.call_count, 1)  # the replaced app is not answered from the old map
+            self.frame(77_000)
+            self.assertEqual(joined.call_count, 2)
+
+    def test_switching_the_app_or_live_updates_off_and_on_applies_at_once(self):
+        self.enterContext(patch.object(bot, "_is_dc_admin", return_value=True))
+        self.enterContext(patch.object(bot, "queue_status_app"))
+        joined = self.enterContext(patch.object(bot, "_realtime_join"))
+        with patch.object(bot.time, "monotonic", return_value=500.0):
+            self.frame(10_001)
+            expected = 1
+            for what in ("live", "app"):
+                bot.report_command(self.client, 1, self.event(f"{what} off", chat_id=1))
+                self.frame(10_001)
+                self.assertEqual(joined.call_count, expected, what)
+                bot.report_command(self.client, 1, self.event(f"{what} on", chat_id=1))
+                self.frame(10_001)
+                expected += 1
+                self.assertEqual(joined.call_count, expected, what)
+
     def test_pongs_are_spaced(self):
         self.frame(10_001)
         self.rpc.send_webxdc_realtime_data.reset_mock()
@@ -327,6 +419,9 @@ class TestSilencingAndSync(DbCase):
         until = database.get_resource_by_id(rid)["maintenance_until"]
         self.assertLessEqual(until, before + 366 * 86400)
         self.assertGreaterEqual(until, before + 365 * 86400)
+        self.assertIn("capped at 365 days", self.replies()[-1])
+        bot.pause_command(self.client, 1, self.event(f"{rid} 2h"))
+        self.assertNotIn("capped", self.replies()[-1])
 
     def test_sync_in_a_relayed_message_is_ignored(self):
         block = '[UPTIME_BOT_SYNC_DATA]\n[{"url": "https://example.org", "type": "http"}]\n[/UPTIME_BOT_SYNC_DATA]'
@@ -464,7 +559,8 @@ class TestUpdateScript(unittest.TestCase):
         self.source, self.node, stubs = directory / "source", directory / "node", directory / "stubs"
         stubs.mkdir()
         for name in ("docker", "curl"):
-            (stubs / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{directory}/calls"\n')
+            (stubs / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{directory}/calls"\n'
+                                      f'[ ! -f "{directory}/{name}_fails" ]\n')
             (stubs / name).chmod(0o755)
         self.env = {"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org",
@@ -507,6 +603,33 @@ class TestUpdateScript(unittest.TestCase):
         self.release("v1.1.0")
         self.assertEqual(self.update().returncode, 0)
         self.assertEqual(self.deployed(), "v1.1.0")
+
+    def builds(self):
+        return (self.directory / "calls").read_text().count("docker compose up -d --build")
+
+    def test_a_failed_build_is_retried_until_one_succeeds(self):
+        env = {"MONITOR_URL": "https://ping.example.org/x"}
+        self.assertEqual(self.update(**env).returncode, 0)
+        self.release("v1.1.0")
+        (self.directory / "docker_fails").touch()
+        for _ in range(3):  # HEAD already is at the release after the first run
+            result = self.update(**env)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("Already on", result.stdout)
+            self.assertTrue((self.directory / "calls").read_text().splitlines()[-1].endswith("/x/fail"))
+        self.assertEqual(self.builds(), 4)
+        (self.directory / "docker_fails").unlink()
+        self.assertEqual(self.update(**env).returncode, 0)
+        self.assertEqual(self.builds(), 5)
+        result = self.update(**env)
+        self.assertIn("Already on release v1.1.0", result.stdout)
+        self.assertEqual(self.builds(), 5)
+
+    def test_files_cron_writes_stay_out_of_the_build(self):
+        for file in (".dockerignore", ".gitignore"):
+            lines = (ROOT / file).read_text().split()
+            for name in (".deployed_commit", "*.log", "*.log.*", "nohup.out"):
+                self.assertIn(name, lines, file)
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is needed to sign a tag")
     def test_with_allowed_signers_only_a_signed_tag_under_its_own_name_is_deployed(self):

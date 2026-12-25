@@ -9,6 +9,8 @@ edit and reaction the bot sends therefore goes through this queue:
   BURST (5), so the relay's bucket never runs dry.
 - Priorities: alerts first, then command replies, live incident edits, the peer protocol and
   telemetry. Within a priority, first come first served (keeps the order within a chat).
+- Reserved share: after REPLIES_PER_PEER_SEND replies or edits, a waiting peer or telemetry job
+  goes next, so a stream of commands cannot keep votes waiting until they expire.
 - Merging: a job with a key replaces a waiting job with the same key - it keeps that job's place
   in the queue, takes the more urgent priority, and both callers get the result. An incident
   message edited five times while the queue is full goes out once, with the latest text.
@@ -33,6 +35,9 @@ RATE_PER_MINUTE = 50
 BURST = 5
 MAX_PENDING = 2000
 IDLE_BEAT_SECONDS = 30.0
+# Replies and live edits sent for each peer / telemetry send while both are waiting (alerts are not counted
+# and always go first): peers get at least a third of what alerts leave.
+REPLIES_PER_PEER_SEND = 2
 
 PRIO_ALERT = 0      # new / resolved incidents, status changes, SSL, stale, DEGRADED, admin alerts
 PRIO_REPLY = 1      # command replies and reactions
@@ -72,6 +77,7 @@ class Outbox:
         self.clock = clock
         self._tokens = float(burst)
         self._tokens_ts = clock()
+        self._replies_since_peer = 0
         self._heap = []  # (priority, seq, job); a merged job is re-pushed, the old entry skipped
         self._by_key = {}
         self._seq = itertools.count()
@@ -174,10 +180,27 @@ class Outbox:
                 # Wait for the next token; a more urgent job arriving meanwhile is picked then
                 self._cond.wait(min(IDLE_BEAT_SECONDS, (1 - self._tokens) / self.rate))
                 continue
-            heapq.heappop(self._heap)
-            self._finish(job)
+            job = self._reserved(job)
+            if job is self._heap[0][2]:
+                heapq.heappop(self._heap)
+            self._finish(job)  # a job taken from inside the heap stays there as a done entry
             self._tokens -= 1
+            if job.priority >= PRIO_PEER:
+                self._replies_since_peer = 0
+            elif job.priority != PRIO_ALERT:
+                self._replies_since_peer += 1
             return job
+
+    def _reserved(self, job):
+        """The job to send instead of `job` (the most urgent one) when peers are due their share.
+        Looks through the queue only when a reply is about to go and the share is due."""
+        if job.priority not in (PRIO_REPLY, PRIO_UPDATE) or self._replies_since_peer < REPLIES_PER_PEER_SEND:
+            return job
+        now = self.clock()
+        waiting = [entry for entry in self._heap
+                   if entry[2].priority >= PRIO_PEER and not entry[2].done
+                   and (entry[2].expires_at is None or now < entry[2].expires_at)]
+        return min(waiting)[2] if waiting else job
 
     def _alive(self):
         callback = self.on_alive

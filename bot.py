@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.7"
+VERSION = "3.3.8"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -302,7 +302,24 @@ COMMANDS_PER_MINUTE = 30
 COMMAND_MAX_KEYS = 10000
 _command_windows = collections.OrderedDict()
 _command_warnings = collections.OrderedDict()
+# One person (key fingerprint) over all chats: below the total, so that one person cannot use it up.
+COMMANDS_PER_SENDER_PER_MINUTE = max(1, int(os.environ.get("COMMANDS_PER_SENDER_PER_MINUTE", "40")))
+_command_sender_windows = collections.OrderedDict()
+# All non-admin senders and chats together. Replies share one paced outbox with peer votes and telemetry.
+COMMANDS_PER_MINUTE_TOTAL = max(1, int(os.environ.get("COMMANDS_PER_MINUTE_TOTAL", "60")))
+_command_total = collections.deque()  # at most COMMANDS_PER_MINUTE_TOTAL timestamps
+_command_total_warned = float("-inf")
 _command_lock = threading.Lock()
+
+
+def _sender_key(bot, accid, msg) -> str | None:
+    """The person behind a message: their key fingerprint, or their address when no key is readable.
+    Never the contact id (one person can be several contacts)."""
+    if _msg_encrypted(msg):
+        fp = _get_contact_fingerprint(bot, accid, msg.from_id)
+        if isinstance(fp, str) and fp:
+            return fp.upper()
+    return _monitor_sender_address(bot, accid, msg)
 
 
 def command_budget(handler):
@@ -311,11 +328,15 @@ def command_budget(handler):
         msg = event.msg
         if _is_dc_admin(bot, accid, msg.from_id, msg=msg):
             return handler(bot, accid, event)
+        global _command_total_warned
+        person = _sender_key(bot, accid, msg) or ""  # "": everyone who cannot be identified shares one budget
         now = time.monotonic()
-        key = (accid, msg.chat_id, msg.from_id)
+        key = (accid, msg.chat_id, person)
         chat = (accid, msg.chat_id)
+        sender = (accid, person)
+        total_reached = False
         with _command_lock:
-            for entries in (_command_windows, _command_warnings):
+            for entries in (_command_windows, _command_sender_windows, _command_warnings):
                 while entries:
                     first, value = next(iter(entries.items()))
                     stamp = value[-1] if isinstance(value, collections.deque) else value
@@ -325,17 +346,44 @@ def command_budget(handler):
             window = _command_windows.pop(key, collections.deque())
             while window and now - window[0] >= 60:
                 window.popleft()
-            allowed = len(window) < COMMANDS_PER_MINUTE
+            if not _command_windows and not window:
+                # No sender is being counted, so nothing is left in the other counts either
+                _command_total.clear()
+                _command_sender_windows.clear()
+            own = _command_sender_windows.pop(sender, collections.deque())
+            while own and now - own[0] >= 60:
+                own.popleft()
+            in_chat = len(window) < COMMANDS_PER_MINUTE
+            allowed = in_chat and len(own) < COMMANDS_PER_SENDER_PER_MINUTE
+            # One warning a minute per chat for the chat's limit, per person for the limit over all chats
+            warned = sender if in_chat else chat
+            warn = not allowed and now - _command_warnings.get(warned, float("-inf")) >= 60
             if allowed:
-                window.append(now)
-            _command_windows[key] = window
-            warn = not allowed and now - _command_warnings.get(chat, float("-inf")) >= 60
+                while _command_total and now - _command_total[0] >= 60:
+                    _command_total.popleft()
+                if len(_command_total) >= COMMANDS_PER_MINUTE_TOTAL:
+                    allowed = False  # dropped without a reply: replies are what is being saved
+                    if now - _command_total_warned >= 60:
+                        _command_total_warned, total_reached = now, True
+                else:
+                    _command_total.append(now)
+                    window.append(now)
+                    own.append(now)
+            if window:
+                _command_windows[key] = window
+            if own:
+                _command_sender_windows[sender] = own
             if warn:
-                _command_warnings[chat] = now
+                _command_warnings[warned] = now
+        if total_reached:
+            logger.warning("Command limit for all senders reached (%s a minute); further commands are dropped",
+                           COMMANDS_PER_MINUTE_TOTAL)
         if allowed:
             return handler(bot, accid, event)
         if warn:
-            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Slow down: at most 30 commands per minute per sender in this chat."))
+            limit = (f"{COMMANDS_PER_SENDER_PER_MINUTE} commands per minute per person over all chats" if in_chat
+                     else f"{COMMANDS_PER_MINUTE} commands per minute per sender in this chat")
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"Slow down: at most {limit}."))
     return guarded
 
 
@@ -2979,6 +3027,8 @@ _HOSTNAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$')  # no leading "-": it 
 def _ipv6_literal(text: str) -> str | None:
     """Normalized IPv6 address (compressed, lowercase) if text is one, else None."""
     import ipaddress
+    if "%" in text:  # a scope id ("fe80::1%eth0") would give one address many spellings
+        return None
     try:
         return ipaddress.IPv6Address(text).compressed
     except ValueError:
@@ -3124,6 +3174,24 @@ def target_type(target: str) -> str:
     except ValueError:
         return "http"
 
+def _parse_blocked_addresses(value: str) -> tuple:
+    networks = []
+    for item in (value or "").replace(";", ",").split(","):
+        item = item.strip().replace("[", "").replace("]", "")
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logging.getLogger("uptime_bot").error("BLOCKED_ADDRESSES: %r is not an address or network; ignored", item)
+    return tuple(networks)
+
+
+# Addresses this node never connects to, on top of the private ranges: typically the public addresses of the
+# host itself, where services may listen that the firewall hides from the Internet. Empty by default: a node
+# cannot tell from inside its container which addresses are its host's, and an operator may monitor them.
+BLOCKED_ADDRESSES = _parse_blocked_addresses(os.environ.get("BLOCKED_ADDRESSES", ""))
+
 _YGGDRASIL_NET = None
 
 def _is_blocked_ip(ip) -> bool:
@@ -3136,6 +3204,8 @@ def _is_blocked_ip(ip) -> bool:
     global _YGGDRASIL_NET
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
+    if BLOCKED_ADDRESSES and any(ip in net for net in BLOCKED_ADDRESSES):
+        return True
     if _YGGDRASIL_NET is None:
         _YGGDRASIL_NET = ipaddress.ip_network("200::/7")
     if isinstance(ip, ipaddress.IPv6Address) and ip in _YGGDRASIL_NET:
@@ -3963,6 +4033,16 @@ def _no_ipv6_note(url: str, check_type: str) -> str:
     return ""
 
 
+_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+))*$", re.IGNORECASE)
+
+
+def _is_disguised_address(host: str) -> bool:
+    """A host of numbers only that is not an address in its usual notation ("2130706433", "127.1", "0x7f000001"):
+    some clients connect to it as an IPv4 address without asking the resolver, and no host name looks like that."""
+    host = host.rstrip(".")
+    return bool(_NUMERIC_HOST_RE.match(host)) and _literal_ip(host) is None
+
+
 def is_safe_target_url(url: str, check_type: str = "http", *, resolve_dns: bool = True, dns_deadline=None) -> bool:
     """Validates target format and blocks dangerous internal/private/metadata IP addresses (SSRF prevention)."""
     try:
@@ -3971,7 +4051,7 @@ def is_safe_target_url(url: str, check_type: str = "http", *, resolve_dns: bool 
             return False
 
         host = _target_host(validated, check_type)
-        if not host:
+        if not host or "%" in host or _is_disguised_address(host):
             return False
 
         # Block localhost / link-local / cloud metadata
@@ -4089,6 +4169,10 @@ def _get_verified_peer_for_msg(bot, accid, msg, is_private_chat: bool = True, *,
                     logger.info(f"Peer {updated.get('node_name')} now sends from {updated['email']} (was {peer['email']})")
                 if "fingerprint" in changes:
                     logger.info(f"Peer {updated.get('node_name')} bound to key {fp}")
+                    _notify_admin_threadsafe(
+                        f"🔐 **Peer key bound**: 🛰️ **{updated.get('node_name')}** (`{updated['email']}`) is now "
+                        f"the key `{fp[-8:]}`. If that is not the other bot's key, remove it with "
+                        f"`/rmpeer {updated['email']}`.")
                     with _peer_rt_lock:
                         if _peer_identity(peer) in _peer_caps_attempted:
                             _peer_caps_attempted.discard(_peer_identity(peer))
@@ -4127,14 +4211,18 @@ def _get_contact_fingerprint(bot, accid, contact_id, contact=None):
     """The contact's key fingerprint, or None; see dc_fingerprint. `contact` is unused, kept for callers."""
     return dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
 
-def _monitor_sender(bot, accid, msg) -> tuple[str | None, bool]:
-    """(sender address, is admin) of a message that adds monitors, for the per-host and per-sender limits."""
+def _monitor_sender_address(bot, accid, msg) -> str | None:
     try:
         contact = bot.rpc.get_contact(accid, msg.from_id)
         addr = getattr(contact, "address", None) or (contact.get("address") if isinstance(contact, dict) else None)
     except Exception:
         addr = None
-    return (addr.lower() if isinstance(addr, str) and addr else None), _is_dc_admin(bot, accid, msg.from_id, msg=msg)
+    return addr.lower() if isinstance(addr, str) and addr else None
+
+
+def _monitor_sender(bot, accid, msg) -> tuple[str | None, bool]:
+    """(sender address, is admin) of a message that adds monitors, for the per-host and per-sender limits."""
+    return _monitor_sender_address(bot, accid, msg), _is_dc_admin(bot, accid, msg.from_id, msg=msg)
 
 
 def _is_dc_admin(bot, accid, contact_id, chat_id: int = None, *, msg=None):
@@ -8058,46 +8146,54 @@ async def handle_icon(request):
         return web.FileResponse(filename, headers=headers)
     return web.Response(status=404)
 
-async def handle_qr_svg(request):
+QR_REQUESTS_PER_MINUTE = 60  # per client address
+_qr_images = {}  # "svg" / "png" -> (invite link, image bytes)
+
+
+def _qr_image(kind: str, link: str) -> bytes:
+    """The invite link as a QR image, built once per link."""
+    cached = _qr_images.get(kind)
+    if cached and cached[0] == link:
+        return cached[1]
+    import qrcode
+    buf = io.BytesIO()
+    if kind == "svg":
+        import qrcode.image.svg
+        qr = qrcode.QRCode(image_factory=qrcode.image.svg.SvgPathImage, border=2)
+        qr.add_data(link)
+        qr.make(fit=True)
+        qr.make_image().save(buf)
+    else:
+        qr = qrcode.QRCode(box_size=6, border=2)
+        qr.add_data(link)
+        qr.make(fit=True)
+        qr.make_image(fill_color="black", back_color="white").save(buf, format="PNG")
+    _qr_images[kind] = (link, buf.getvalue())
+    return buf.getvalue()
+
+
+async def _handle_qr(request, kind: str, content_type: str):
+    if not check_rate_limit(request, "qr", QR_REQUESTS_PER_MINUTE, 60):
+        return web.Response(status=429, text="Too Many Requests")
     link = get_bot_invite_link()
     if link:
         try:
-            import qrcode
-            import qrcode.image.svg
-            qr = qrcode.QRCode(image_factory=qrcode.image.svg.SvgPathImage, border=2)
-            qr.add_data(link)
-            qr.make(fit=True)
-            img = qr.make_image()
-            buf = io.BytesIO()
-            img.save(buf)
             headers = {
                 "Cache-Control": "public, max-age=3600",
-                "Content-Type": "image/svg+xml"
+                "Content-Type": content_type
             }
-            return web.Response(body=buf.getvalue(), headers=headers)
+            return web.Response(body=_qr_image(kind, link), headers=headers)
         except Exception as e:
-            logger.error(f"Error generating qr.svg: {e}")
+            logger.error(f"Error generating qr.{kind}: {e}")
     return web.Response(status=404)
 
+
+async def handle_qr_svg(request):
+    return await _handle_qr(request, "svg", "image/svg+xml")
+
+
 async def handle_qr_png(request):
-    link = get_bot_invite_link()
-    if link:
-        try:
-            import qrcode
-            qr = qrcode.QRCode(box_size=6, border=2)
-            qr.add_data(link)
-            qr.make(fit=True)
-            img = qr.make_image(fill_color="black", back_color="white")
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            headers = {
-                "Cache-Control": "public, max-age=3600",
-                "Content-Type": "image/png"
-            }
-            return web.Response(body=buf.getvalue(), headers=headers)
-        except Exception as e:
-            logger.error(f"Error generating qr.png: {e}")
-    return web.Response(status=404)
+    return await _handle_qr(request, "png", "image/png")
 
 async def _run_web_server():
     app = web.Application(client_max_size=256 * 1024)
@@ -8675,6 +8771,7 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
             record_sent_mail("other")
             stat_event("mail_out")
             database.set_chat_webxdc(chat_id, msg_id)
+            _forget_realtime_targets()
             database.set_config(f"webxdc_posted_at:{chat_id}", str(now))
             database.set_config(f"webxdc_update_count:{chat_id}", "0")
             database.set_config(f"webxdc_app_version:{chat_id}", str(max(WEBXDC_APP_VERSION, WEBXDC_DELTA_APP_VERSION)))
@@ -9012,13 +9109,63 @@ def _status_member_count(bot, accid, chat_id):
         return 0
 
 
+# Frames of the status app come from any chat member, and each one used to cost database reads and could send
+# the whole state. So: a budget per app message before anything is looked up, the message -> chat map kept in
+# memory, and at most one state (and one pong) per REALTIME_REPLY_GAP. A channel message reaches every member
+# who has the app open, so one answer serves them all.
+REALTIME_FRAME_BURST = 20
+REALTIME_FRAMES_PER_SECOND = 2.0
+REALTIME_REPLY_GAP = 3.0        # seconds; the app repeats its hello every 5 s until a state arrives
+REALTIME_TARGETS_TTL = 10.0     # the map is read again at most this often ...
+REALTIME_TARGETS_MISS_TTL = 2.0  # ... or this soon after a frame of a message that is not in it (a new app)
+_REALTIME_BUCKETS_MAX = 1000
+_realtime_buckets = collections.OrderedDict()  # msg_id -> (tokens, monotonic time)
+_realtime_targets = None  # (monotonic time, (database path, forced chats), {msg_id: chat_id})
+
+
+def _realtime_frame_allowed(msg_id) -> bool:
+    now = time.monotonic()
+    with _realtime_lock:
+        tokens, stamp = _realtime_buckets.pop(msg_id, (float(REALTIME_FRAME_BURST), now))
+        tokens = min(float(REALTIME_FRAME_BURST), tokens + max(0.0, now - stamp) * REALTIME_FRAMES_PER_SECOND)
+        allowed = tokens >= 1
+        _realtime_buckets[msg_id] = (tokens - 1 if allowed else tokens, now)
+        while len(_realtime_buckets) > _REALTIME_BUCKETS_MAX:
+            _realtime_buckets.popitem(last=False)
+    return allowed
+
+
+def _forget_realtime_targets() -> None:
+    """A chat's app message or settings changed: read the map again at the next frame."""
+    global _realtime_targets
+    _realtime_targets = None
+
+
 def _realtime_chat_for_msg(msg_id):
     """The realtime-enabled chat whose current status app instance is msg_id, else None."""
-    for chat_id in set(database.get_status_app_chats()) | STATUS_REALTIME_CHATS:
-        if (realtime_chat(chat_id) and database.get_chat_webxdc(chat_id)["webxdc_msg_id"] == msg_id
-                and not database.get_peer_by_chat_id(chat_id)):
-            return chat_id
-    return None
+    global _realtime_targets
+    now = time.monotonic()
+    cached = _realtime_targets
+    read_from = (database.DB_PATH, frozenset(STATUS_REALTIME_CHATS))
+    if cached is not None and cached[1] == read_from:
+        age = now - cached[0]
+        if age < (REALTIME_TARGETS_TTL if msg_id in cached[2] else REALTIME_TARGETS_MISS_TTL):
+            return cached[2].get(msg_id)
+    targets = database.get_status_realtime_targets(read_from[1])
+    _realtime_targets = (now, read_from, targets)
+    return targets.get(msg_id)
+
+
+def _realtime_reply_due(msg_id, what: str) -> bool:
+    """At most one "state" and one "pong" answer per REALTIME_REPLY_GAP and channel."""
+    now = time.time()
+    with _realtime_lock:
+        entry = _realtime_channels.get(msg_id)
+        if entry:
+            if 0 <= now - entry.get(what, float("-inf")) < REALTIME_REPLY_GAP:
+                return False
+            entry[what] = now
+    return True
 
 
 def _decode_realtime(data):
@@ -9085,6 +9232,8 @@ def on_status_realtime(bot, accid, event):
         return
     if _dispatch_peer_rt(bot, accid, msg_id, event):
         return
+    if not _realtime_frame_allowed(msg_id):
+        return
     chat_id = _realtime_chat_for_msg(msg_id)
     if chat_id is None:
         return
@@ -9102,10 +9251,13 @@ def on_status_realtime(bot, accid, event):
             entry["received"] = True
             entry["last_seen"] = time.time()
     if msg["t"] == "hello":
-        _send_realtime_state(bot, accid, msg_id, force=True)
+        if _realtime_reply_due(msg_id, "state_at"):
+            _send_realtime_state(bot, accid, msg_id, force=True)
         return
     # A state that does not change is not resent, so answer the heartbeat: the app shows the
     # channel is alive ("Live · checked HH:MM:SS") instead of an "Updated" time that stands still.
+    if not _realtime_reply_due(msg_id, "pong_at"):
+        return
     try:
         pong = json.dumps({"t": "pong", "v": REALTIME_PROTOCOL, "ts": int(time.time())}).encode()
         bot.rpc.send_webxdc_realtime_data(accid, msg_id, list(pong))
@@ -10317,6 +10469,29 @@ def donate_command(bot, accid, event):
              "Thank you! 🙏"
     ))
 
+# Off by default: whoever sends /initadmin first to an unclaimed bot becomes its admin. On: the command needs
+# a one-time code that only this process's log shows (a new one after a restart).
+INITADMIN_REQUIRE_CODE = os.environ.get("INITADMIN_REQUIRE_CODE", "0").strip().lower() in ("1", "true", "yes", "on")
+_admin_claim_code = None
+
+
+def _log_admin_claim_code() -> str:
+    global _admin_claim_code
+    if _admin_claim_code is None:
+        _admin_claim_code = secrets.token_hex(8)
+    logger.warning("No admin is set. Claim this bot with: /initadmin %s", _admin_claim_code)
+    return _admin_claim_code
+
+
+def _announce_unclaimed_admin() -> None:
+    """At start, when nobody is the admin yet: the code to claim with, or how to close the open claim."""
+    if INITADMIN_REQUIRE_CODE:
+        _log_admin_claim_code()
+    else:
+        logger.warning("No admin is set: the first /initadmin wins. To close this, set ADMIN_DC_FINGERPRINT "
+                       "or INITADMIN_REQUIRE_CODE=1 in .env.")
+
+
 @dc_cli.on(events.NewMessage(command="/initadmin"))
 @command_budget
 def initadmin_command(bot, accid, event):
@@ -10324,6 +10499,13 @@ def initadmin_command(bot, accid, event):
     if any(database.get_effective_admin()):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
         return
+    if INITADMIN_REQUIRE_CODE:
+        given = str(event.payload or "").strip()
+        if _admin_claim_code is None or not hmac.compare_digest(given.encode(), _admin_claim_code.encode()):
+            _log_admin_claim_code()
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+                text="❌ This bot needs the one-time code from its log: `/initadmin <code>`."))
+            return
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
@@ -10420,7 +10602,8 @@ async def _fetch_html_title(url, timeout=TITLE_DEADLINE):
                         text = data.decode("utf-8", errors="ignore")
                     match = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
                     if match:
-                        return re.sub(r"\s+", " ", html.unescape(match.group(1))).strip()[:database.MAX_NAME_LENGTH] or None
+                        title = _PROTOCOL_MARKER.sub(r"［\1", html.unescape(match.group(1)))
+                        return re.sub(r"\s+", " ", title).strip()[:database.MAX_NAME_LENGTH] or None
     except Exception as exc:
         logger.warning(redact_url(f"Could not fetch title for {url}: {exc}"))
     return None
@@ -10449,6 +10632,25 @@ def parse_duration_string(s: str) -> int | None:
 
 _chat_ping_anti_spam: dict[int, float] = {}
 PING_COOLDOWN_SECONDS = 15
+# /ping budget of one person over all chats (the cooldown above is per chat). Admin exempt.
+PINGS_PER_SENDER_PER_MINUTE = max(1, int(os.environ.get("PINGS_PER_SENDER_PER_MINUTE", "8")))
+_ping_sender_windows = collections.OrderedDict()  # key fingerprint (else address) -> deque of start times
+_PING_SENDER_MAX_KEYS = 10000
+
+
+def _ping_sender_allowed(key: str | None, now: float) -> bool:
+    if not key:
+        return True  # nobody to count for; the chat cooldown still applies
+    window = _ping_sender_windows.pop(key, None) or collections.deque()
+    while window and now - window[0] >= 60:
+        window.popleft()
+    allowed = len(window) < PINGS_PER_SENDER_PER_MINUTE
+    if allowed:
+        window.append(now)
+    _ping_sender_windows[key] = window
+    while len(_ping_sender_windows) > _PING_SENDER_MAX_KEYS:
+        _ping_sender_windows.popitem(last=False)
+    return allowed
 
 @dc_cli.on(events.NewMessage(command="/ping"))
 @dc_cli.on(events.NewMessage(command="/check"))
@@ -10464,6 +10666,11 @@ def ping_command(bot, accid, event):
             remaining = int(PING_COOLDOWN_SECONDS - (now - last_ping)) + 1
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
                 text=f"⏳ Please wait {remaining}s before running another diagnostic check."
+            ))
+            return
+        if not _ping_sender_allowed(_sender_key(bot, accid, msg), now):
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
+                text=f"⏳ At most {PINGS_PER_SENDER_PER_MINUTE} diagnostic checks a minute per person. Please wait."
             ))
             return
         _chat_ping_anti_spam[msg.chat_id] = now
@@ -10963,6 +11170,9 @@ def remove_command(bot, accid, event):
         MsgData(text="ℹ️ **Usage:**\n• `/delete <id>` — Delete monitor by ID\n• `/delete <url>` — Delete monitor by URL/domain\n• Reply `/delete` directly to an incident or outage alert message.")
     )
 
+MAX_PAUSE_SECONDS = 365 * 86400  # a longer "pause" is a monitor that never alerts again
+
+
 @dc_cli.on(events.NewMessage(command="/pause"))
 @dc_cli.on(events.NewMessage(command="/mute"))
 @dc_cli.on(events.NewMessage(command="/maintenance"))
@@ -11041,6 +11251,9 @@ def pause_command(bot, accid, event):
                 logger.info(f"Pause quote in chat {msg.chat_id} did not match any local resources, ignoring.")
                 return
 
+    capped = duration_secs > MAX_PAUSE_SECONDS
+    duration_secs = min(duration_secs, MAX_PAUSE_SECONDS)
+
     if not target_res:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
             text="Usage: `/pause <id|url> [duration]` or reply `/pause [duration]` to an alert.\n\n"
@@ -11060,10 +11273,11 @@ def pause_command(bot, accid, event):
         database.set_resource_maintenance(msg.chat_id, r["id"], until_ts)
         paused_names.append(f"• `ID: {r['id']}` **{r['name']}** (`{r['url']}`)")
         
+    capped_note = f"\n\nℹ️ The duration was capped at {MAX_PAUSE_SECONDS // 86400} days." if capped else ""
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(
         text=f"⏸️ **Maintenance Mode Enabled** (active for `{dur_str}`, until `{until_dt_str} UTC`):\n\n" +
              "\n".join(paused_names) +
-             "\n\n_Outage alerts will be suppressed until maintenance expires, or use `/resume`._"
+             "\n\n_Outage alerts will be suppressed until maintenance expires, or use `/resume`._" + capped_note
     ))
 
 @dc_cli.on(events.NewMessage(command="/resume"))
@@ -11345,8 +11559,10 @@ def report_command(bot, accid, event):
             database.set_chat_report_full(chat_id, 0)
         elif len(args) == 2 and args[0] == "live":
             database.set_chat_report_live(chat_id, args[1])
+            _forget_realtime_targets()
         elif len(args) == 2 and args[0] == "app":
             database.set_chat_report_app(chat_id, args[1])
+            _forget_realtime_targets()
             if args[1] != "off":
                 queue_status_app(chat_id, bot, accid)
         elif len(args) == 2 and args[0] in ("partial", "full"):
@@ -13202,6 +13418,8 @@ def on_start(bot, _args):
         if admin_email:
             fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
             print(f"Bot Administrator: {admin_email}{fp_suffix}")
+        elif not admin_fp:
+            _announce_unclaimed_admin()
             
         try:
             transports = bot.rpc.list_transports(dc_accid)
@@ -13984,6 +14202,11 @@ def on_new_message(bot, accid, event):
 
     frame, body = _peer_frame(text)
     if frame == "BOT_SYNC_DATA":
+        relayed_as = getattr(msg, "override_sender_name", None)
+        if isinstance(relayed_as, str) and relayed_as:
+            # A bridge posting in someone else's name: not another uptime bot's own /sync
+            logger.warning("[SYNC RECEIVE] Ignoring sync data in a relayed message")
+            return
         _handle_sync_data(bot, accid, event)
         return
 
@@ -14184,8 +14407,31 @@ def _disable_core_dumps():
         logger.info("Could not disable core dumps: %s", exc)
 
 
+def _restrict_data_permissions() -> None:
+    """The database holds invite tokens, peer channel keys and monitor URLs, the core's directory the bot's
+    private key and relay password: files are created for the bot's user only and existing ones closed."""
+    os.umask(0o077)
+    from appdirs import user_config_dir
+    directories = [user_config_dir("uptimebot")]
+    data_dir = os.getenv("DC_DB_DIR")
+    if data_dir:
+        # Only a directory of its own: not one that holds the program, the working directory or a home
+        data = Path(data_dir).resolve()
+        others = (Path(__file__).resolve(), Path.cwd().resolve(), Path.home().resolve())
+        if not any(data == other or data in other.parents for other in others):
+            directories.append(str(data))
+    files = [database.DB_PATH + suffix for suffix in ("", "-wal", "-shm", "-journal")]
+    for path, mode in [(d, 0o700) for d in directories] + [(f, 0o600) for f in files]:
+        try:
+            if os.path.exists(path):
+                os.chmod(path, mode)
+        except OSError as exc:
+            logger.warning("Cannot restrict access to %s: %s", path, exc)
+
+
 def main():
     _disable_core_dumps()
+    _restrict_data_permissions()
     import sys
     if len(sys.argv) > 2 and sys.argv[1] == "init" and sys.argv[2] == "transport":
         if len(sys.argv) < 4:

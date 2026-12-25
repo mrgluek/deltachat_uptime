@@ -4,6 +4,17 @@ services:
     build: .
     init: true
     restart: unless-stopped
+    # The bot runs as root inside the container (its data directory is root's). It needs none of the
+    # capabilities dropped here, and nothing it starts may gain more (ping keeps NET_RAW)
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - AUDIT_WRITE
+      - MKNOD
+      - NET_BIND_SERVICE
+      - SETFCAP
+      - SETPCAP
+      - SYS_CHROOT
     # Up to 200 checks run at once (CHECK_CONCURRENCY), plus idle keep-alive connections;
     # Docker's default of 1024 open files would leave little headroom
     ulimits:
@@ -42,6 +53,14 @@ services:
       - SOURCES_ENABLED=${SOURCES_ENABLED:-1}
       - SOURCE_LOCAL_FAIL_VOTES=${SOURCE_LOCAL_FAIL_VOTES:-1}
       - YGG_ENABLED=${YGG_ENABLED:-0}
+      # 3.3.8: see .env.example and the README. The first three are passed only when set
+      - BLOCKED_ADDRESSES
+      - ADMIN_DC_EMAIL
+      - ADMIN_DC_FINGERPRINT
+      - INITADMIN_REQUIRE_CODE=${INITADMIN_REQUIRE_CODE:-0}
+      - COMMANDS_PER_MINUTE_TOTAL=${COMMANDS_PER_MINUTE_TOTAL:-60}
+      - COMMANDS_PER_SENDER_PER_MINUTE=${COMMANDS_PER_SENDER_PER_MINUTE:-40}
+      - PINGS_PER_SENDER_PER_MINUTE=${PINGS_PER_SENDER_PER_MINUTE:-8}
     # CPU cap: 1 core by default, because Docker refuses a cap above the number of cores of the
     # host. On a host with 2 or more cores set UPTIME_CPUS=2 in .env (de2 runs with 2: at 1 core
     # the container was throttled about 23 periods a minute and votes timed out)

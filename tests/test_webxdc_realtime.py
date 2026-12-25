@@ -112,11 +112,12 @@ class TestWebxdcRealtime(unittest.TestCase):
         bot.on_status_realtime(self.client, 1, ad)
         self.rpc.send_webxdc_realtime_advertisement.assert_called_once_with(1, 500)
         bot.on_status_realtime(self.client, 1, Event(kind="WebxdcRealtimeData", msg_id=500, data=data({"t": "hello"})))
+        self.now += bot.REALTIME_REPLY_GAP
         bot.on_status_realtime(self.client, 1, Event(kind="WebxdcRealtimeData", msg_id=500, data=data({"t": "hello"})))
         self.assertEqual(len(self.sent_states()), 2)  # hello always answers, even when unchanged
         bot.on_status_realtime(self.client, 1, Event(kind="WebxdcRealtimeData", msg_id=500, data=data({"t": "ping"})))
         self.assertEqual(len(self.sent_states()), 2)  # ping keeps the channel and gets a pong, no state
-        self.assertEqual(self.pongs(), [{"t": "pong", "v": 1, "ts": 10000}])
+        self.assertEqual(self.pongs(), [{"t": "pong", "v": 1, "ts": int(self.now)}])
 
     def test_other_chats_and_old_instances_are_ignored(self):
         bot.on_status_realtime(self.client, 1, Event(kind="WebxdcRealtimeAdvertisementReceived", msg_id=499))

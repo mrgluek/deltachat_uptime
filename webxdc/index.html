@@ -117,6 +117,11 @@ function render(state) {
 // a delta against the previous stored update.
 const newer = state => !currentState || (state && (state.generated_at || 0) >= (currentState.generated_at || 0));
 // DELTA-BEGIN
+// Any member of the chat can send an update. One dated ahead of this device would hide every later real one, so
+// it is not taken over a state that is not, and gives way to any that is not. A device with a slow clock sees
+// every state as ahead and orders them as usual.
+const CLOCK_SKEW = 3600;
+const ahead = state => (state.generated_at || 0) > Date.now() / 1000 + CLOCK_SKEW;
 const DELTA_DROP = ["delta", "base", "chg", "rm"];
 function mergeDelta(current, delta) {
   const byId = new Map(current.monitors.map(m => [m.id, m]));
@@ -131,14 +136,14 @@ function mergeDelta(current, delta) {
 // Apply a delta only when we hold a state at least as new as its base and it is newer than ours;
 // if its base is newer than what we hold we missed an update: wait for the next snapshot.
 function acceptPayload(payload) {
-  if (!payload) return;
+  if (!payload || (currentState && ahead(payload) && !ahead(currentState))) return;
   if (payload.delta) {
     if (!currentState) return;
     const held = currentState.generated_at || 0;
     if (payload.generated_at > held && payload.base <= held) render(mergeDelta(currentState, payload));
     return;
   }
-  if (newer(payload)) render(payload);
+  if (newer(payload) || (ahead(currentState) && !ahead(payload))) render(payload);
 }
 // DELTA-END
 // Core replays history in serial order.

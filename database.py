@@ -1074,9 +1074,9 @@ def target_host(url: str) -> str:
 
 # Resource functions
 def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval: int = 60, expected_keyword: str = None, http_method: str = None, *, added_by: str = None, limits: bool = False) -> int:
-    """Adds a monitor. With `limits` (set for every sender but the admin), a chat holds at most
-    MAX_MONITORS_PER_HOST monitors of one host and one sender (`added_by`) at most MAX_MONITORS_PER_SENDER
-    monitors in all chats."""
+    """Adds a monitor. A chat holds at most MAX_MONITORS_PER_CHAT. With `limits` (set for every sender but
+    the admin), a chat also holds at most MAX_MONITORS_PER_HOST monitors of one host, one sender (`added_by`)
+    at most MAX_MONITORS_PER_SENDER monitors in all chats, and the node at most MAX_MONITORS_TOTAL."""
     validate_monitor_fields(url, name, expected_keyword)
     added_by = (added_by or "").strip().lower() or None
     with _writer_transaction() as conn:
@@ -1088,7 +1088,8 @@ def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval
         count = cursor.execute("SELECT COUNT(*) FROM resources WHERE dc_chat_id = ?", (dc_chat_id,)).fetchone()[0]
         if count >= MAX_MONITORS_PER_CHAT:
             raise MonitorLimitError(f"Monitor limit reached: {MAX_MONITORS_PER_CHAT} monitors per chat.")
-        if cursor.execute("SELECT COUNT(*) FROM resources").fetchone()[0] >= MAX_MONITORS_TOTAL:
+        # The admin (limits=False) is exempt from the total too, so others cannot fill it up against them
+        if limits and cursor.execute("SELECT COUNT(*) FROM resources").fetchone()[0] >= MAX_MONITORS_TOTAL:
             raise MonitorLimitError(f"Monitor limit reached: {MAX_MONITORS_TOTAL} monitors in total.")
         if limits:
             host = target_host(url)
@@ -1541,8 +1542,20 @@ def get_incident_by_msg_id(dc_chat_id: int, msg_id: int) -> dict | None:
     finally:
         conn.close()
 
+def _mentions(text: str, needle: str, *, after_scheme: bool = False) -> bool:
+    """needle stands in text as a whole target or name, not as a part of a longer one: "https://a.org" is not
+    mentioned by "https://a.org/page", "a.org" not by "data.org". `after_scheme`: "://" may precede it."""
+    if needle not in text:
+        return False  # most monitors of a chat: no pattern to build
+    before = r"(?<![\w.\-@/=&%#])"
+    if after_scheme:
+        before = rf"(?:{before}|(?<=://))"
+    after = r"(?![\w\-]|[./:?#=&%@]+[\w\-])"
+    return re.search(before + re.escape(needle) + after, text) is not None
+
+
 def get_resources_matching_text(dc_chat_id: int, text: str) -> list[dict]:
-    """Finds all resources in dc_chat_id whose url or name appears in text."""
+    """Finds all resources in dc_chat_id whose url or name is mentioned in text."""
     if not text:
         return []
     resources = get_resources(dc_chat_id)
@@ -1553,10 +1566,11 @@ def get_resources_matching_text(dc_chat_id: int, text: str) -> list[dict]:
         name = r.get("name", "").strip().lower()
         if url:
             url_no_scheme = re.sub(r'^https?://', '', url).rstrip('/')
-            if url in text_lower or (url_no_scheme and url_no_scheme in text_lower):
+            if _mentions(text_lower, url.rstrip('/')) or (
+                    url_no_scheme and _mentions(text_lower, url_no_scheme, after_scheme=url != url_no_scheme)):
                 matched.append(r)
                 continue
-        if name and len(name) >= 3 and name in text_lower:
+        if name and len(name) >= 3 and _mentions(text_lower, name):  # a name is often the URL itself
             matched.append(r)
     return matched
 
@@ -3663,6 +3677,24 @@ def get_status_app_chats() -> list[int]:
                 "ON cfg.key = 'report_app:' || c.dc_chat_id WHERE cfg.value IN ('on', 'only') AND c.abandoned_at IS NULL")]
     finally:
         conn.close()
+
+
+def get_status_realtime_targets(forced_chat_ids=()) -> dict:
+    """{status app message id: chat id} of the chats whose app answers realtime frames: the app is on (or the
+    chat is forced by STATUS_REALTIME_CHATS), live updates are on (or forced), and it is not a peer's chat.
+    One connection and one statement, whatever the number of chats."""
+    forced = [int(c) for c in forced_chat_ids]
+    marks = ",".join("?" * len(forced)) or "NULL"
+    with contextlib.closing(_connect()) as conn:
+        return {msg_id: chat_id for chat_id, msg_id in conn.execute(f"""
+            SELECT c.dc_chat_id, c.webxdc_msg_id FROM chats c
+            LEFT JOIN config app ON app.key = 'report_app:' || c.dc_chat_id
+            LEFT JOIN config live ON live.key = 'report_live:' || c.dc_chat_id
+            WHERE c.webxdc_msg_id IS NOT NULL
+              AND (c.dc_chat_id IN ({marks})
+                   OR (app.value IN ('on', 'only') AND c.abandoned_at IS NULL AND live.value = 'on'))
+              AND c.dc_chat_id NOT IN (SELECT chat_id FROM peers WHERE chat_id IS NOT NULL)
+            """, forced)}
 
 
 NOTIFY_EVENT_KINDS = ("incident_start", "incident_end", "partial_start", "partial_end")

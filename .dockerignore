@@ -8,3 +8,9 @@ data/
 *.db-wal
 *.db-shm
 tests/
+.git
+.env.local
+*.log
+.deployed_commit
+*.log.*
+nohup.out

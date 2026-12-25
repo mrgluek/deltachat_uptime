@@ -17,7 +17,27 @@ main() {
 # --- HEALTHCHECKS SUPPORT ---
 # Create a .env.local file in this directory to enable monitoring:
 #   echo 'MONITOR_URL=https://ping.gluek.info/ping/YOUR-UUID' > .env.local
-[ -f .env.local ] && . .env.local
+# The file is read as data (KEY=value lines, optionally quoted), never run as shell.
+local_setting() {
+    local line value
+    line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" .env.local | tail -n 1 || true)
+    [ -n "$line" ] || return 1
+    value=${line#*=}
+    value=${value%$'\r'}
+    case "$value" in
+        \"*) value=${value#\"}; value=${value%%\"*} ;;
+        \'*) value=${value#\'}; value=${value%%\'*} ;;
+        *) value=${value%%[[:space:]]*} ;;
+    esac
+    printf '%s' "$value"
+}
+if [ -f .env.local ]; then
+    for key in MONITOR_URL UPDATE_REF UPDATE_ALLOWED_SIGNERS; do
+        if value=$(local_setting "$key"); then
+            printf -v "$key" '%s' "$value"
+        fi
+    done
+fi
 
 hc_ping() {
     [ -n "$MONITOR_URL" ] && curl -fsS -m 10 --retry 5 -o /dev/null "${MONITOR_URL}${1:-}" || true
@@ -73,13 +93,37 @@ fi
 
 REMOTE=$(git rev-parse "$TARGET^{commit}")
 LOCAL=$(git rev-parse HEAD)
+# The commit of the last build that came up. HEAD moves before the build, so after a failed one it is
+# ahead of what runs: only this file says that a release is deployed.
+DEPLOYED_FILE=.deployed_commit
+DEPLOYED=$(cat "$DEPLOYED_FILE" 2>/dev/null || true)
 
 FORCE=false
 if [ "$1" = "-f" ] || [ "$1" = "--force" ]; then
     FORCE=true
 fi
 
-if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
+# Optional: with UPDATE_ALLOWED_SIGNERS (a git "allowed signers" file, kept outside the checkout) only a
+# release tag (or branch commit) signed with one of those SSH keys is deployed.
+verify_target() {
+    local signers=$UPDATE_ALLOWED_SIGNERS kind=commit
+    [ -f "$signers" ] || fail "UPDATE_ALLOWED_SIGNERS=$signers: no such file."
+    case "$TARGET" in refs/tags/*) kind=tag ;; esac
+    git cat-file "$kind" "$TARGET" | grep -q -e '-----BEGIN SSH SIGNATURE-----' \
+        || fail "$WHAT is not signed with an SSH key, not deploying it."
+    git -c gpg.ssh.allowedSignersFile="$signers" "verify-$kind" "$TARGET" \
+        || fail "$WHAT has no signature from an allowed key, not deploying it."
+    if [ "$kind" = tag ]; then
+        # An old signed tag object under a new name would roll the node back
+        [ "$(git cat-file tag "$TARGET" | sed -n '/^tag /{s/^tag //p;q;}')" = "${TARGET#refs/tags/}" ] \
+            || fail "$WHAT points to a tag signed under another name, not deploying it."
+    fi
+}
+
+if [ "$LOCAL" != "$REMOTE" ] || [ "$DEPLOYED" != "$REMOTE" ] || [ "$FORCE" = true ]; then
+    if [ -n "$UPDATE_ALLOWED_SIGNERS" ] && [ "$FORCE" != true ]; then
+        verify_target
+    fi
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
     else
@@ -87,6 +131,7 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
         git reset --hard "$REMOTE"
     fi
     docker compose up -d --build
+    git rev-parse HEAD > "$DEPLOYED_FILE"
     docker image prune -f
     echo "✅ Operation completed: $(git describe --tags --always)."
 else

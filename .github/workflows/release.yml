@@ -9,14 +9,15 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check the version and take the notes from CHANGELOG.md
         run: |
@@ -48,30 +49,35 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     container:
-      image: curlimages/curl:latest
+      image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
     steps:
       - name: Send notification
         env:
           MESSAGE: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
         run: |
           SUBJECT=$(printf '%s\n' "$MESSAGE" | head -n 1)
           curl -H "Title: $SUBJECT" \
                -H "Tags: robot,gear" \
-               -d "Author: ${{ github.actor }}
-               Link: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}" \
+               -d "Author: $ACTOR
+               Link: $RELEASE_URL" \
                https://ntfy.gluek.info/uptime_changelog
 
       - name: Trigger Home Assistant Add-ons Sync
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          VERSION_TAG: ${{ github.ref_name }}
         run: |
+          # A release tag is vX.Y.Z: anything else is not put into the request body
+          case "$VERSION_TAG" in *[!A-Za-z0-9._-]*) echo "Unexpected tag name"; exit 1 ;; esac
           if [ -n "$SYNC_TOKEN" ]; then
             curl -sSL -X POST \
                  -H "Accept: application/vnd.github+json" \
                  -H "Authorization: Bearer $SYNC_TOKEN" \
                  -H "X-GitHub-Api-Version: 2022-11-28" \
                  https://api.github.com/repos/mrgluek/hass-addons-deltachat/dispatches \
-                 -d '{"event_type":"bot-updated","client_payload":{"addon":"uptime","version":"${{ github.ref_name }}"}}'
+                 -d '{"event_type":"bot-updated","client_payload":{"addon":"uptime","version":"'"$VERSION_TAG"'"}}'
             echo "Successfully dispatched bot-updated for uptime"
           else
             echo "SYNC_TOKEN secret not configured, skipping dispatch"

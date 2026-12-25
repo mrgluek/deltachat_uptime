@@ -57,7 +57,8 @@ class TestOutbox(unittest.TestCase):
         for prio, label in ((PRIO_TELEMETRY, "telemetry"), (PRIO_REPLY, "reply 1"), (PRIO_PEER, "peer"),
                             (PRIO_ALERT, "alert"), (PRIO_REPLY, "reply 2"), (PRIO_UPDATE, "update")):
             ob.submit(lambda: None, priority=prio, label=label)
-        self.assertEqual(drain(ob), ["alert", "reply 1", "reply 2", "update", "peer", "telemetry"])
+        # Peers get their reserved share: after two replies or edits, the waiting peer job goes next
+        self.assertEqual(drain(ob), ["alert", "reply 1", "reply 2", "peer", "update", "telemetry"])
 
     def test_same_key_merges_into_waiting_job(self):
         ob = queued()

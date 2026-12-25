@@ -58,7 +58,7 @@ class TestMonitorLimits(DatabaseCase):
         with patch.object(database, 'MAX_MONITORS_PER_CHAT', 2), patch.object(database, 'MAX_MONITORS_TOTAL', 3):
             def add(index):
                 try:
-                    return database.add_resource(50, f'https://example.org/{index}', 'Test', 'http')
+                    return database.add_resource(50, f'https://example.org/{index}', 'Test', 'http', limits=True)
                 except database.MonitorLimitError:
                     return None
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -66,14 +66,14 @@ class TestMonitorLimits(DatabaseCase):
             self.assertEqual(sum(value is not None for value in results), 2)
             database.add_resource(51, 'https://example.org/third', 'Third', 'http')
             with self.assertRaisesRegex(database.MonitorLimitError, '3 monitors in total'):
-                database.add_resource(52, 'https://example.org/fourth', 'Fourth', 'http')
+                database.add_resource(52, 'https://example.org/fourth', 'Fourth', 'http', limits=True)
         self.assertEqual(len(database.get_all_resources()), 3)
 
     def test_existing_monitors_survive_lower_limits_and_remain_editable(self):
         ids = [database.add_resource(50, f'https://example.org/{n}', f'Monitor {n}', 'http') for n in range(90)]
         with patch.object(database, 'MAX_MONITORS_PER_CHAT', 1), patch.object(database, 'MAX_MONITORS_TOTAL', 1):
             with self.assertRaises(database.MonitorLimitError):
-                database.add_resource(50, 'https://new.example.org', 'New', 'http')
+                database.add_resource(50, 'https://new.example.org', 'New', 'http', limits=True)
             self.assertIsNone(database.add_resource(50, 'https://example.org/0', 'Duplicate', 'http'))
             self.assertTrue(database.set_resource_keyword(50, ids[0], 'still works'))
             database.update_resource_status(ids[0], 'up', 1)
@@ -183,7 +183,9 @@ class TestCommandBudget(DatabaseCase):
     def test_sliding_window_sender_chat_admin_and_warning(self):
         calls = []
         handler = bot.command_budget(lambda b, a, e: calls.append((e.msg.chat_id, e.msg.from_id)))
-        with patch.object(bot.time, 'monotonic', return_value=100) as clock:
+        # The budget of all senders together is tested in test_release_338; keep it out of the way here
+        with patch.object(bot, 'COMMANDS_PER_MINUTE_TOTAL', 1000), \
+                patch.object(bot.time, 'monotonic', return_value=100) as clock:
             for _ in range(30):
                 handler(self.client, 1, self.event)
             clock.return_value = 130

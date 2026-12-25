@@ -8,3 +8,6 @@ data/
 *.db-wal
 *.db-shm
 tests/
+.git
+.env.local
+*.log

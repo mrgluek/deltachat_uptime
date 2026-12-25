@@ -22,6 +22,7 @@ def main():
         database.set_config("admin_dc_email", "")
         database.set_admin_fingerprint("")
         print("✅ Admin credentials have been completely cleared.")
+        print("⚠️ The first /initadmin now wins. Claim at once, set --fingerprint, or run with INITADMIN_REQUIRE_CODE=1.")
         return
 
     if args.email:

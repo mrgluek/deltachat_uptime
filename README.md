@@ -293,7 +293,7 @@ docker compose run --rm uptime_bot python set_admin.py --email admin@yourdomain.
 docker compose run --rm uptime_bot python set_admin.py --fingerprint 1234ABCD1234ABCD1234ABCD1234ABCD1234ABCD
 ```
 
-`ADMIN_DC_EMAIL` and `ADMIN_DC_FINGERPRINT` provide environment fallbacks. Either configured owner value prevents `/initadmin` from replacing ownership; if neither is set, only the first claim succeeds.
+`ADMIN_DC_EMAIL` and `ADMIN_DC_FINGERPRINT` provide environment fallbacks. Either configured owner value prevents `/initadmin` from replacing ownership; if neither is set, only the first claim succeeds. `docker-compose.yml` passes both from `.env` (3.3.8). With `INITADMIN_REQUIRE_CODE=1` the claim is `/initadmin <code>`, with the one-time code the bot prints in its log while it has no admin.
 
 ### 3. Run the Bot
 Start the bot daemon in background:
@@ -313,7 +313,9 @@ Tell the bot your public status domain so that it generates correct dashboard li
 ```
 
 ### 6. Updates
-Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.24.0` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure.
+Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.24.0` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure. The file is read as `KEY=value` data, not run as shell, and only these keys are used.
+
+Signed releases (optional): set `UPDATE_ALLOWED_SIGNERS=/root/uptime_allowed_signers` in `.env.local` to a git [allowed signers](https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgsshallowedSignersFile) file kept outside the checkout (one line: `you@example.org ssh-ed25519 AAAA…`). `update.sh` then deploys only a tag (or, when following a branch, a commit) signed with one of those SSH keys; releases must be tagged with `git tag -s`.
 
 Releasing: merge into `main`, then `git tag -a vX.Y.Z -m "..." <commit> && git push origin vX.Y.Z`. Pushing the tag publishes the GitHub release with that version's `CHANGELOG.md` section (`bot.py` must have that `VERSION`) and sends the ntfy notification and the Home Assistant add-on sync.
 
@@ -325,8 +327,11 @@ You can customize the bot's name, avatar, and status text by passing environment
 - `STATUS_TEXT` — Customize the status/about text of the bot.
 - `AVATAR_PATH` — Path to an image file (PNG/JPG) to use as the bot's profile avatar (default: falls back to `icon.png` or `icon.jpg` in the project root).
 - `MAX_MONITORS_PER_CHAT` — Maximum monitors when adding to a chat (default: `300`).
-- `MAX_MONITORS_TOTAL` — Maximum monitors when adding across the bot (default: `3000`). Existing monitors keep running if either limit is lowered below the current count; these settings never delete or pause monitors.
+- `MAX_MONITORS_TOTAL` — Maximum monitors when adding across the bot (default: `3000`; the admin is exempt). Existing monitors keep running if either limit is lowered below the current count; these settings never delete or pause monitors.
 - `MAX_MONITORS_PER_HOST` — Maximum monitors of one host per chat for senders other than the admin (default: `10`). `MAX_MONITORS_PER_SENDER` — Maximum monitors one sender added over all chats (default: `500`). Neither removes existing monitors, and the admin is exempt. `/sync` data from another bot counts too.
+- `BLOCKED_ADDRESSES` — Comma-separated addresses or networks this node never connects to, in addition to private and reserved ones (default: none). See "Protecting the host" below.
+- `COMMANDS_PER_MINUTE_TOTAL` — Commands a minute from all non-admin senders together (default: `60`). `PINGS_PER_SENDER_PER_MINUTE` — `/ping` checks a minute per person (key fingerprint) over all chats (default: `8`).
+- `INITADMIN_REQUIRE_CODE` — `1`: `/initadmin` needs the one-time code from the log (default: `0`).
 - `PROBE_ONLY_PER_HOST_PER_MINUTE` — Checks per minute against one host for targets that peers asked this node to probe (default: `6`); `MAX_PROBE_TARGETS_TOTAL` — active mirrored targets over all peers (default: `2000`, at most 200 per peer).
 - `UPTIME_CPUS` — CPU cap of the container, read by `docker-compose.yml` (default: `1`). On a host with 2 or more cores, `2` is recommended: at a cap of 1 core the container was throttled about 23 periods a minute on de2 and peer votes timed out; at 2 the throttling dropped to near zero. Docker refuses a cap above the number of cores of the host, so the default stays `1`.
 - `UPTIME_WATCHDOG_SECONDS` — Watchdog limit, read by `docker-compose.yml` (default: `900`). When the scheduler loop, the 30-second audit, the outbox thread (stuck inside a send) or the Delta Chat core (probed once a minute) is silent for this long, the bot writes the stacks of all threads to the log and exits with code 70, and Docker restarts it. `0` turns the watchdog off. `docker kill -s USR1 deltachat_uptime_bot` dumps the stacks on demand (also with the watchdog off). A core start that takes longer than the limit (a very long database migration) would be restarted in a loop: raise the limit then.
@@ -337,7 +342,13 @@ You can customize the bot's name, avatar, and status text by passing environment
 - `GLOBALPING_TOKEN` — Optional token for `/gping` (default: none, anonymous: 250 tests an hour); `GLOBALPING_BUDGET_PER_HOUR` — tests `/gping` may spend per hour (default: `200`). Both are read from `.env` through `docker-compose.yml`; see `.env.example`.
 - `TRUSTED_PROXIES` — Comma-separated proxy IPs/CIDRs allowed to supply `X-Forwarded-For` (default: `127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`). The right-most untrusted address in that chain identifies the client. Headers from other socket peers are ignored; an empty setting disables forwarding-header trust.
 
-New monitor inputs are limited to 2,048 characters for URLs, 100 for names and 200 for keywords, including sync and peer inputs. Automatically derived names are shortened to 100 characters. Incoming sync JSON is capped at 64 KiB; peer protocol messages at 8 MiB (HELLO, HELLO_ACK and single cross-check messages at 16 KB), enough for the largest 200-entry telemetry batch with maximum-length Unicode fields escaped by JSON. Non-admin senders can run 30 commands per minute per chat (sliding window); excess commands are silently dropped after one “Slow down” reply per minute per chat. Admins are exempt, and `/ping` checks its existing 15-second chat cooldown before validation or DNS.
+New monitor inputs are limited to 2,048 characters for URLs, 100 for names and 200 for keywords, including sync and peer inputs. Automatically derived names are shortened to 100 characters. Incoming sync JSON is capped at 64 KiB; peer protocol messages at 8 MiB (HELLO, HELLO_ACK and single cross-check messages at 16 KB), enough for the largest 200-entry telemetry batch with maximum-length Unicode fields escaped by JSON. Non-admin senders can run 30 commands per minute per chat (sliding window); excess commands are silently dropped after one “Slow down” reply per minute per chat. Admins are exempt, and `/ping` checks its existing 15-second chat cooldown before validation or DNS. All non-admin senders together are limited too (`COMMANDS_PER_MINUTE_TOTAL`), and the outgoing queue keeps at least a third of what alerts leave for peer messages.
+
+A `/pause` lasts at most 365 days. `/remove` and `/pause` match a monitor by ID, by its exact URL, host or name, or by a whole mention of them in the quoted text.
+
+**Protecting the host.** Private, loopback and reserved addresses are never checked. The public addresses of the host itself are not known inside the container: if services listen on all interfaces there and are only hidden from the Internet by a firewall, list the host's addresses in `BLOCKED_ADDRESSES`, or make the firewall refuse connections from the Docker bridge to the host (an `INPUT` rule, since such traffic is not forwarded). Monitors of a listed address report it as blocked on this node.
+
+The bot keeps its database and the core's directory readable by its own user only. `docker-compose.yml` forbids gaining privileges and drops capabilities the bot does not use.
 
 Web client rate buckets expire after inactivity and retain at most 10,000 keys. Dashboard HTML is rendered in a background database worker, cached per token for 15 seconds (up to 1,000 entries), and limited to four concurrent renders; excess requests receive `503` with `Retry-After: 15`. Status responses retain their no-store and other security headers.
 

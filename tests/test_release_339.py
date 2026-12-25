@@ -238,6 +238,34 @@ class TestWideTrim(WideTrimCase):
                          ("off", "dry"))
 
 
+class TestDryReply(WideTrimCase):
+    OWN = INCOMING = VISIBLE = LARGE = 1
+
+    def replies(self, *payloads):
+        sent = []
+        event = MagicMock()
+        event.msg.from_id = 7
+        with patch.object(bot, "_is_dc_admin", return_value=True), \
+                patch.object(bot, "_dc_send_msg_with_stats", side_effect=lambda b, a, c, m, **k: sent.append(m.text)), \
+                patch.object(bot, "_command_allowed", return_value=True, create=True):
+            for payload in payloads:
+                event.payload = payload
+                bot.hiddentrim_command(self.bot, 1, event)
+        return sent
+
+    def test_dry_says_the_wide_rule_still_deletes(self):
+        reply = self.replies("wide on", "dry")[1]
+        self.assertIn("set to `dry`", reply)
+        self.assertIn("wide rule is still `on`", reply)
+        self.assertIn("`/hiddentrim wide off`", reply)
+        self.assertIn("`/hiddentrim wide dry`", reply)
+
+    def test_no_warning_when_the_wide_rule_does_not_delete(self):
+        sent = self.replies("dry", "wide off", "dry", "wide on", "on", "off")
+        for reply in (sent[0], sent[2], sent[4], sent[5]):
+            self.assertNotIn("still", reply)
+
+
 class TestSharedTlsContext(unittest.TestCase):
     def setUp(self):
         saved = dict(blockcheck._tls_contexts)
@@ -257,6 +285,23 @@ class TestSharedTlsContext(unittest.TestCase):
             self.assertIsNot(blockcheck.tls_context(), first)
         self.assertEqual((first.check_hostname, first.verify_mode), (True, ssl.CERT_REQUIRED))
         self.assertEqual((unchecked.check_hostname, unchecked.verify_mode), (False, ssl.CERT_NONE))
+
+    def test_a_context_without_ca_certificates_is_not_kept(self):
+        empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.assertEqual(empty.cert_store_stats()["x509_ca"], 0)
+        good = ssl.create_default_context()
+        with patch.object(blockcheck.ssl, "create_default_context", side_effect=[empty, good]) as make:
+            self.assertIs(blockcheck.tls_context(), empty)   # used once, as before
+            self.assertIs(blockcheck.tls_context(), good)    # built again
+            self.assertIs(blockcheck.tls_context(), good)    # and this one is kept
+        self.assertEqual(make.call_count, 2)
+
+    def test_the_unchecked_context_needs_no_ca_certificates(self):
+        empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with patch.object(blockcheck.ssl, "create_default_context", return_value=empty) as make:
+            blockcheck.tls_context(verify=False)
+            blockcheck.tls_context(verify=False)
+        self.assertEqual(make.call_count, 1)
 
     def test_checks_use_it(self):
         seen = []
@@ -321,6 +366,23 @@ class TestPingOrder(unittest.TestCase):
         self.assertEqual(self.ping(), ([], None))
         self.raw.ping.assert_not_awaited()
         self.binary.assert_not_awaited()
+
+    def test_concurrent_series_at_start_do_not_fail_falsely(self):
+        # The datagram socket stays silent here. The first series finds the raw socket and remembers it
+        # while the second still waits on the datagram socket: that silence must not be its result.
+        async def dgram(ip, timeout):
+            if ip == "2001:db8::2":
+                await asyncio.sleep(0.05)
+            raise asyncio.TimeoutError
+
+        self.dgram.side_effect = dgram
+
+        async def both():
+            return await asyncio.gather(bot.ping_series("2001:db8::1", count=3),
+                                        bot.ping_series("2001:db8::2", count=3))
+
+        self.assertEqual(asyncio.run(both()), [([0.02] * 3, None)] * 2)
+        self.assertIs(bot._ping_method[True], bot._aioping_once)
 
     def test_the_first_answer_stands_when_no_method_gets_a_reply(self):
         self.dgram.side_effect = OSError(101, "Network is unreachable")

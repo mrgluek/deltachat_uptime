@@ -3720,9 +3720,10 @@ _ping_method = {}  # is IPv6 -> the socket method that last got an echo reply on
 async def ping_series(ip: str, count: int = PING_COUNT) -> tuple[list[float], str | None]:
     """Sends count echoes with the first method that works here: an unprivileged ICMP datagram socket
     (cheaper: it gets only its own replies), aioping (raw socket), the ping binary. A method that got a
-    reply is remembered and used first; while none has, a series without any reply is tried once more
-    with the next method, and the first method's answer stands if that gets none either. Returns (round
-    trips in seconds of the answered echoes, last socket error). Raises FileNotFoundError when no method works."""
+    reply is remembered and used first, and its silence is final. A series without any reply from another
+    method (none remembered yet, or a concurrent series has just remembered a different one) is tried with
+    the next one, and the first answer stands if that gets none either. Returns (round trips in seconds of the
+    answered echoes, last socket error). Raises FileNotFoundError when no method works."""
     is6 = ":" in ip
     known = _ping_method.get(is6)
     methods = [_dgram_ping_once] + ([_aioping_once] if aioping is not None else [])
@@ -3740,7 +3741,7 @@ async def ping_series(ip: str, count: int = PING_COUNT) -> tuple[list[float], st
         if rtts:
             _ping_method[is6] = send_one
             return rtts, error
-        if _ping_method.get(is6) is not None:
+        if _ping_method.get(is6) is send_one:
             return silent or (rtts, error)
         silent = silent or (rtts, error)
     if silent is not None:
@@ -12939,6 +12940,9 @@ def hiddentrim_command(bot, accid, event):
     elif value in HIDDEN_TRIM_MODES:
         database.set_config("hidden_trim", value)
         reply = f"✅ Hidden status update cleanup set to `{value}`."
+        if value == "dry" and get_hidden_trim_wide_mode() == "on":
+            reply += ("\n⚠️ The wide rule is still `on` and keeps deleting all hidden service messages older than "
+                      "a day. To stop it: `/hiddentrim wide dry` (count only) or `/hiddentrim wide off`.")
     elif words == ["wide"]:
         reply = _hidden_trim_wide_line()
     elif len(words) == 2 and words[0] == "wide" and words[1] in HIDDEN_TRIM_MODES:

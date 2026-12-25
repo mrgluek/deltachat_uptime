@@ -75,7 +75,9 @@ _tls_contexts = {}  # verify -> (time.monotonic() it was built, context)
 
 def tls_context(verify: bool = True) -> ssl.SSLContext:
     """The shared client context (read-only for callers). verify: the system CAs and the host name are checked,
-    as ssl.create_default_context() does; without it nothing is checked (block probes only)."""
+    as ssl.create_default_context() does; without it nothing is checked (block probes only).
+    A verifying context that loaded no CA certificate (bundle missing or being replaced, or a host with only a
+    CA directory, read on demand) is not kept: the next check builds its own, as before 3.3.9."""
     now = time.monotonic()
     entry = _tls_contexts.get(verify)
     if entry is None or now - entry[0] >= TLS_CONTEXT_TTL:
@@ -83,6 +85,8 @@ def tls_context(verify: bool = True) -> ssl.SSLContext:
         if not verify:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
+        elif not ctx.cert_store_stats()["x509_ca"]:
+            return ctx
         entry = _tls_contexts[verify] = (now, ctx)
     return entry[1]
 

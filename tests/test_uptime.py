@@ -3142,8 +3142,11 @@ class TestUptimeBot(unittest.TestCase):
 
         orig_aioping = bot.aioping
         bot.aioping = mock_aioping
+        bot._ping_method.clear()
         try:
-            with patch('asyncio.create_subprocess_exec') as mock_subproc:
+            # No ICMP datagram socket here, so the raw socket method is used
+            no_dgram = unittest.mock.AsyncMock(side_effect=bot.PingSocketUnavailable("Permission denied"))
+            with patch('asyncio.create_subprocess_exec') as mock_subproc, patch('bot._dgram_ping', no_dgram):
                 res = {"type": "ping", "url": "ping-host.com"}
                 is_up, details, lat = asyncio.run(bot.run_single_check(res))
                 self.assertTrue(is_up)

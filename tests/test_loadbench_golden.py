@@ -87,12 +87,13 @@ def capture(path):
 class LoadbenchGoldenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with TemporaryDirectory() as directory:
-            fixture = Path(directory) / "fixture.db"
-            subprocess.run([sys.executable, "-m", "tools.loadbench.gen_db", "--db", str(fixture)],
-                           cwd=ROOT, check=True, capture_output=True, timeout=60)
-            run = subprocess.run([sys.executable, __file__, "--capture", str(fixture)],
-                                 cwd=ROOT, check=True, capture_output=True, text=True, timeout=120)
+        directory = TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.fixture = fixture = Path(directory.name) / "fixture.db"
+        subprocess.run([sys.executable, "-m", "tools.loadbench.gen_db", "--db", str(fixture)],
+                       cwd=ROOT, check=True, capture_output=True, timeout=60)
+        run = subprocess.run([sys.executable, __file__, "--capture", str(fixture)],
+                             cwd=ROOT, check=True, capture_output=True, text=True, timeout=120)
         cls.results = json.loads(run.stdout)
 
     def test_report_notice_messages_and_journal_calls_match_baseline(self):
@@ -100,6 +101,13 @@ class LoadbenchGoldenTests(unittest.TestCase):
         self.assertEqual(self.results["report_notices"], [
             "440a0260066c6d855065348efd2c6174869c0f1ccfe70a2d151a0fef44ae2099", 3577, {"alert": 304},
         ])
+
+    def test_scheduler_scenarios_run(self):
+        # Both failed from 3.0.3 to 3.3.8 on a missing RPC stub that nothing noticed.
+        for name in ("scheduler_tick", "startup"):
+            run = subprocess.run([sys.executable, "-m", "tools.loadbench.run", "--db", str(self.fixture),
+                                  "--only", name], cwd=ROOT, capture_output=True, text=True, timeout=300)
+            self.assertEqual(run.returncode, 0, run.stdout[-1000:] + run.stderr[-1000:])
 
     def test_status_states_and_hashes_match_baseline_for_every_chat(self):
         self.assertEqual(self.results["status_apps"], [

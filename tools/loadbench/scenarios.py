@@ -94,6 +94,11 @@ class FakeRPC:
         self.bench.meter.add("rpc_calls")
         self.bench.meter.add("rpc_bytes", size)
 
+    def get_info(self, accid):
+        # No core database here: the hidden message trim finds no file and skips its pass.
+        self.count("get_info")
+        return {}
+
     def get_contact(self, accid, contact_id):
         self.count("get_contact")
         return {"address": "loadbench@example.invalid"}

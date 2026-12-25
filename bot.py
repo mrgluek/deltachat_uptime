@@ -87,7 +87,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.8"
+VERSION = "3.3.9"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -796,6 +796,7 @@ _node_vote_history = {}       # node -> deque of (time.time(), alone_failing: bo
 # /stats: counters since start and events of the last hour (in memory, reset on restart)
 _bot_stats = {"started": time.time(), "trimmed": 0, "user_trimmed": 0, "hidden_trimmed": 0,
               "hidden_candidates": None, "hidden_bytes": 0, "hidden_pass_at": None,
+              "hidden_wide_trimmed": 0, "hidden_wide_candidates": None,
               "app_retired": 0, "app_retire_candidates": None}
 _stat_events = collections.defaultdict(collections.deque)  # name -> times of the last hour
 _cpu_samples = collections.deque(maxlen=4)  # (time.monotonic(), {name: cpu seconds}) once a minute
@@ -1340,6 +1341,26 @@ _HIDDEN_TRIM_SQL = (
 _hidden_trim_lock = threading.Lock()
 _hidden_trim_warned = set()
 
+# The wide rule (3.3.9): every hidden service row older than a day, the bot's own and incoming ones (edit
+# and delete requests, reactions, status update carriers, commands the core hides). It has its own setting
+# (config key hidden_trim_wide, default dry), so an upgrade never makes a node delete more by itself.
+# Kept: special chats (trash), info and device messages, webxdc apps, drafts and messages not sent yet
+# (state, or still in the core's send queue), messages not fully downloaded, anything younger than a day by
+# both timestamps, and every message id the bot keeps a reference to.
+HIDDEN_TRIM_WIDE_WEBXDC = 80
+_HIDDEN_TRIM_WIDE_WHERE = (
+    "hidden = 1 AND +chat_id > 9 AND (from_id = 1 OR from_id > 9) AND type != :webxdc "
+    "AND state NOT IN (18, 19, 20) AND download_state = 0 "
+    "AND timestamp < :cutoff AND timestamp_rcvd < :cutoff "
+    "AND id NOT IN (SELECT value FROM json_each(:protected)) "
+    "AND id NOT IN (SELECT msg_id FROM {queue})")
+_HIDDEN_TRIM_WIDE_IDS_SQL = "SELECT id FROM msgs WHERE " + _HIDDEN_TRIM_WIDE_WHERE + " ORDER BY id LIMIT :limit"
+_HIDDEN_TRIM_WIDE_COUNT_SQL = (
+    "SELECT COUNT(*), COALESCE(SUM(from_id = 1), 0), "
+    "COALESCE(SUM(from_id = 1 AND type = 10 AND length(param) > :min_param AND param LIKE '%E={{%'), 0) "
+    "FROM msgs WHERE " + _HIDDEN_TRIM_WIDE_WHERE)
+_CORE_SEND_QUEUES = ("smtp2", "smtp")  # core 2.73 and older cores
+
 
 def get_hidden_trim_mode() -> str:
     value = (database.get_config("hidden_trim") or "dry").strip().lower()
@@ -1349,6 +1370,23 @@ def get_hidden_trim_mode() -> str:
 def _hidden_trim_mode_or_unknown() -> str:
     try:
         return get_hidden_trim_mode()
+    except Exception:
+        return "unknown"
+
+
+def get_hidden_trim_wide_setting() -> str:
+    value = (database.get_config("hidden_trim_wide") or "dry").strip().lower()
+    return value if value in HIDDEN_TRIM_MODES else "dry"
+
+
+def get_hidden_trim_wide_mode() -> str:
+    """What the wide rule does now: its setting, or off while the whole cleanup is off."""
+    return "off" if get_hidden_trim_mode() == "off" else get_hidden_trim_wide_setting()
+
+
+def _hidden_trim_wide_mode_or_unknown() -> str:
+    try:
+        return get_hidden_trim_wide_mode()
     except Exception:
         return "unknown"
 
@@ -1379,45 +1417,102 @@ def _core_db_path(bot, accid):
     return None
 
 
-def _read_hidden_carriers(path, now):
-    """One read-only connection, one query: (ids, total bytes) of the oldest candidate carriers."""
+def _open_core_db_readonly(path):
     conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=5)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-        rows = conn.execute(_HIDDEN_TRIM_SQL, (now - HIDDEN_TRIM_MIN_AGE, HIDDEN_TRIM_MIN_PARAM,
-                                               HIDDEN_TRIM_MAX)).fetchall()
-    finally:
-        conn.close()
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _read_hidden_carriers(conn, now):
+    """One query: (ids, total bytes) of the oldest candidate carriers."""
+    rows = conn.execute(_HIDDEN_TRIM_SQL, (now - HIDDEN_TRIM_MIN_AGE, HIDDEN_TRIM_MIN_PARAM,
+                                           HIDDEN_TRIM_MAX)).fetchall()
     return [r[0] for r in rows], sum(r[1] or 0 for r in rows)
 
 
+def _read_hidden_wide(conn, mode, now, protected):
+    """The wide rule, one query over the message table: mode on gives the oldest HIDDEN_TRIM_MAX ids,
+    mode dry gives (all, own, large carriers among them) counts. None if the core's send queue is not
+    where it is expected: without it a message still waiting to be sent cannot be told apart."""
+    marks = ",".join("?" * len(_CORE_SEND_QUEUES))
+    found = {r[0] for r in conn.execute(
+        f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({marks})", _CORE_SEND_QUEUES)}
+    queue = next((name for name in _CORE_SEND_QUEUES if name in found), None)
+    if queue is None:
+        return None
+    args = {"webxdc": HIDDEN_TRIM_WIDE_WEBXDC, "cutoff": now - HIDDEN_TRIM_MIN_AGE,
+            "protected": json.dumps(sorted(protected))}
+    if mode == "on":
+        sql = _HIDDEN_TRIM_WIDE_IDS_SQL.format(queue=queue)
+        return [r[0] for r in conn.execute(sql, {**args, "limit": HIDDEN_TRIM_MAX})]
+    sql = _HIDDEN_TRIM_WIDE_COUNT_SQL.format(queue=queue)
+    return tuple(conn.execute(sql, {**args, "min_param": HIDDEN_TRIM_MIN_PARAM}).fetchone())
+
+
 def trim_hidden_status_updates(bot, accid, now=None) -> int:
-    """One pass of the hidden carrier trim. Mode off: nothing. Mode dry: logs what it would delete.
-    Mode on: deletes. Returns how many messages were deleted."""
+    """One pass of the hidden message trim: the large status update carriers (setting hidden_trim) and
+    the wide rule over all hidden service rows (setting hidden_trim_wide). Mode off: nothing. Mode dry:
+    logs what it would delete. Mode on: deletes, at most HIDDEN_TRIM_MAX messages a pass; the wide rule
+    includes the large carriers, so only it runs when it is on. Returns how many messages were deleted."""
     if not _hidden_trim_lock.acquire(blocking=False):
         return 0
     try:
         mode = get_hidden_trim_mode()
         if mode == "off":
             return 0
+        wide_mode = get_hidden_trim_wide_setting()
         path = _core_db_path(bot, accid)
         if path is None:
             if "path" not in _hidden_trim_warned:
                 _hidden_trim_warned.add("path")
                 logger.warning("Hidden message trim: the core database file was not found or is not readable; skipped")
             return 0
-        try:
-            ids, size = _read_hidden_carriers(path, int(now if now is not None else time.time()))
-        except Exception as exc:
-            if "read" not in _hidden_trim_warned:
-                _hidden_trim_warned.add("read")
-                logger.warning("Hidden message trim: cannot read %s: %s", path, exc)
-            return 0
-        _bot_stats["hidden_pass_at"] = time.time()
+        now = int(now if now is not None else time.time())
         protected = database.get_retained_message_ids() | database.get_peer_rt_message_ids()
+        ids, size, wide = [], 0, None
+        try:
+            conn = _open_core_db_readonly(path)
+        except Exception as exc:
+            _warn_hidden_trim_read(path, exc)
+            return 0
+        try:
+            if wide_mode != "off":
+                try:
+                    wide = _read_hidden_wide(conn, wide_mode, now, protected | database.get_retire_message_ids())
+                    if wide is None and "queue" not in _hidden_trim_warned:
+                        _hidden_trim_warned.add("queue")
+                        logger.warning("Hidden message trim: the core's send queue table was not found; "
+                                       "the wide rule is skipped")
+                except Exception as exc:  # a core with another message table: the narrow rule still runs
+                    if "wide" not in _hidden_trim_warned:
+                        _hidden_trim_warned.add("wide")
+                        logger.warning("Hidden message trim: the wide rule cannot read %s: %s", path, exc)
+            wide_deletes = wide_mode == "on" and wide is not None
+            if not wide_deletes:
+                try:
+                    ids, size = _read_hidden_carriers(conn, now)
+                except Exception as exc:
+                    _warn_hidden_trim_read(path, exc)
+                    return 0
+        finally:
+            conn.close()
+        _bot_stats["hidden_pass_at"] = time.time()
+        if wide_deletes:
+            _bot_stats["hidden_wide_candidates"] = len(wide)
+            deleted = _delete_trimmed_messages(bot, accid, wide)
+            _bot_stats["hidden_wide_trimmed"] += deleted
+            logger.info("Hidden message trim: deleted %s of %s candidates (wide rule, all hidden service messages)",
+                        deleted, len(wide))
+            return deleted
         ids = [i for i in ids if i not in protected]
         _bot_stats["hidden_candidates"] = len(ids)
         _bot_stats["hidden_bytes"] = size
+        if wide is not None:
+            total, own, large = wide
+            _bot_stats["hidden_wide_candidates"] = total
+            logger.info("Hidden message trim (wide rule, dry): would delete %s hidden service messages older than "
+                        "a day (%s own, %s incoming; %s of them are large status update carriers)",
+                        total, own, total - own, large)
         if mode != "on":
             logger.info("Hidden message trim (dry): would delete %s hidden status update messages (%s bytes in this batch)",
                         len(ids), size)
@@ -1428,6 +1523,12 @@ def trim_hidden_status_updates(bot, accid, now=None) -> int:
         return deleted
     finally:
         _hidden_trim_lock.release()
+
+
+def _warn_hidden_trim_read(path, exc) -> None:
+    if "read" not in _hidden_trim_warned:
+        _hidden_trim_warned.add("read")
+        logger.warning("Hidden message trim: cannot read %s: %s", path, exc)
 
 
 # Old status app instances. Every instance the bot replaced stays on every member's device for ever
@@ -3613,16 +3714,37 @@ async def _ping_binary_series(ip: str, count: int) -> tuple[list[float], str | N
     return [float(t) / 1000 for t in _PING_TIME_RE.findall(out.decode(errors="replace"))], None
 
 
+_ping_method = {}  # is IPv6 -> the socket method that last got an echo reply on this node
+
+
 async def ping_series(ip: str, count: int = PING_COUNT) -> tuple[list[float], str | None]:
-    """Sends count echoes with the first method that works here: aioping (raw socket), an
-    unprivileged ICMP datagram socket, the ping binary. Returns (round trips in seconds of the
-    answered echoes, last socket error). Raises FileNotFoundError when no method works."""
-    methods = ([_aioping_once] if aioping is not None else []) + [_dgram_ping_once]
+    """Sends count echoes with the first method that works here: an unprivileged ICMP datagram socket
+    (cheaper: it gets only its own replies), aioping (raw socket), the ping binary. A method that got a
+    reply is remembered and used first; while none has, a series without any reply is tried once more
+    with the next method, and the first method's answer stands if that gets none either. Returns (round
+    trips in seconds of the answered echoes, last socket error). Raises FileNotFoundError when no method works."""
+    is6 = ":" in ip
+    known = _ping_method.get(is6)
+    methods = [_dgram_ping_once] + ([_aioping_once] if aioping is not None else [])
+    if known in methods:
+        methods.sort(key=lambda m: m is not known)
+    silent = None  # the answer of the first usable method that got no reply
     for send_one in methods:
         try:
-            return await _echo_series(send_one, ip, count)
+            rtts, error = await _echo_series(send_one, ip, count)
         except _PingMethodUnavailable as e:
+            if _ping_method.get(is6) is send_one:
+                del _ping_method[is6]
             logger.debug(f"{send_one.__name__} unavailable for {ip} ({e}), trying the next ping method")
+            continue
+        if rtts:
+            _ping_method[is6] = send_one
+            return rtts, error
+        if _ping_method.get(is6) is not None:
+            return silent or (rtts, error)
+        silent = silent or (rtts, error)
+    if silent is not None:
+        return silent
     return await _ping_binary_series(ip, count)
 
 
@@ -4334,7 +4456,7 @@ async def check_ssl_expiry(url: str, timeout: float = 10.0) -> tuple[int | None,
         if not host:
             return None, "Invalid hostname"
             
-        ctx = ssl.create_default_context()
+        ctx = blockcheck.tls_context()
         writer = await asyncio.wait_for(
             _open_pinned_connection(host, port, ssl=ctx, server_hostname=host),
             timeout=timeout
@@ -4497,7 +4619,7 @@ async def smtp_tls_handshake(url: str, family: int | None = None) -> dict:
     The certificate is checked like MTA-STS senders do: trusted CA and the target host name.
     No timeout here: callers wrap it in asyncio.wait_for."""
     host, port = _smtp_host_port(url)
-    ctx = ssl.create_default_context()
+    ctx = blockcheck.tls_context()
     implicit = port in SMTP_IMPLICIT_TLS_PORTS
     if implicit:
         reader, writer = await _open_pinned_streams(host, port, family, ssl=ctx, server_hostname=host)
@@ -4579,7 +4701,7 @@ async def imaps_tls_handshake(url: str, family: int | None = None, *, deadline: 
     its answer then and its latency ends there. The CAPABILITY/LOGOUT goodbye comes after, for at most 3 s
     and never beyond `deadline` (time.monotonic()), so it cannot turn a good greeting into a timeout."""
     host, port = _imaps_host_port(url)
-    ctx = ssl.create_default_context()
+    ctx = blockcheck.tls_context()
     reader, writer = await _open_pinned_streams(host, port, family, ssl=ctx, server_hostname=host,
                                                 limit=IMAP_LINE_MAX)
     try:
@@ -10436,6 +10558,7 @@ def help_command(bot, accid, event):
             f"/peerrt [off|canary|on] — Show or set the peer channel preview flag\n"
             f"/peerrt <peer name|email> on|off|auto — Set a peer's preview mode\n"
             f"/hiddentrim [off|dry|on] — Show or set the cleanup of hidden status update messages\n"
+            f"/hiddentrim wide [off|dry|on] — Show or set the cleanup of all hidden service messages older than a day\n"
             f"/appretire [off|dry|on|sweep] — Show or set the deletion of old status apps for all members; sweep finds old ones in this chat\n"
             f"/appdelta [on|off] — Show or set small delta updates in the status app (off: always full snapshots)\n"
             f"/nodeignore [node_pat] [target_pat] — Ignore targets on peer node(s) (e.g. `RU* facebook.*`)\n"
@@ -12599,6 +12722,10 @@ def build_stats_report(bot, accid) -> str:
         f"• Old user chat messages deleted since start: {_bot_stats['user_trimmed']}",
         f"• Hidden updates ({_hidden_trim_mode_or_unknown()}): {_bot_stats['hidden_trimmed']} deleted, "
         + ("no pass yet" if _bot_stats["hidden_candidates"] is None else f"last pass {_bot_stats['hidden_candidates']}"),
+        f"• All hidden service messages ({_hidden_trim_wide_mode_or_unknown()}): "
+        f"{_bot_stats['hidden_wide_trimmed']} deleted, "
+        + ("no pass yet" if _bot_stats["hidden_wide_candidates"] is None
+           else f"last pass {_bot_stats['hidden_wide_candidates']}"),
         f"• Old status apps ({_app_retire_mode_or_unknown()}): {_bot_stats['app_retired']} deleted for all, "
         + ("no pass yet" if _bot_stats["app_retire_candidates"] is None else f"last pass {_bot_stats['app_retire_candidates']} due"),
         f"• Status app delta updates: `{_status_app_delta_mode_or_unknown()}`",
@@ -12789,6 +12916,14 @@ def peerrt_command(bot, accid, event):
         reply = "❌ Usage: `/peerrt [off|canary|on]` or `/peerrt <peer name|email> on|off|auto`"
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
 
+
+def _hidden_trim_wide_line() -> str:
+    found = _bot_stats["hidden_wide_candidates"]
+    return (f"All hidden service messages older than a day: `{get_hidden_trim_wide_mode()}` "
+            f"({_bot_stats['hidden_wide_trimmed']} deleted since start"
+            + ("" if found is None else f", last pass found {found}") + ").")
+
+
 @dc_cli.on(events.NewMessage(command="/hiddentrim"))
 @command_budget
 def hiddentrim_command(bot, accid, event):
@@ -12797,14 +12932,22 @@ def hiddentrim_command(bot, accid, event):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ This command is only for the administrator."))
         return
     value = (event.payload or "").strip().lower()
+    words = value.split()
     if not value:
         reply = (f"Hidden status update cleanup: `{get_hidden_trim_mode()}` "
-                 f"({_bot_stats['hidden_trimmed']} deleted since start).")
+                 f"({_bot_stats['hidden_trimmed']} deleted since start).\n{_hidden_trim_wide_line()}")
     elif value in HIDDEN_TRIM_MODES:
         database.set_config("hidden_trim", value)
         reply = f"✅ Hidden status update cleanup set to `{value}`."
+    elif words == ["wide"]:
+        reply = _hidden_trim_wide_line()
+    elif len(words) == 2 and words[0] == "wide" and words[1] in HIDDEN_TRIM_MODES:
+        database.set_config("hidden_trim_wide", words[1])
+        reply = f"✅ Cleanup of all hidden service messages set to `{words[1]}`."
+        if words[1] != "off" and get_hidden_trim_mode() == "off":
+            reply += " It does not run while the whole cleanup is `off`."
     else:
-        reply = "❌ Usage: `/hiddentrim [off|dry|on]`"
+        reply = "❌ Usage: `/hiddentrim [off|dry|on]` or `/hiddentrim wide [off|dry|on]`"
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
 
 

@@ -119,7 +119,7 @@ class TestSmtpHandshake(unittest.IsolatedAsyncioTestCase):
         trusting = ssl.create_default_context(cafile=self.cert)
         self.patches = [
             patch("bot.probe_addresses", AsyncMock(return_value=["127.0.0.1"])),
-            patch("bot.ssl.create_default_context", return_value=trusting),
+            patch("bot.blockcheck.tls_context", return_value=trusting),
         ]
         for p in self.patches:
             p.start()

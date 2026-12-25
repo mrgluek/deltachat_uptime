@@ -322,7 +322,9 @@ class TestDnsPinning(unittest.TestCase):
         mock_aioping.ping = AsyncMock(return_value=0.01)
         writer = MagicMock()
         writer.wait_closed = AsyncMock()
+        no_dgram = AsyncMock(side_effect=bot.PingSocketUnavailable("Permission denied"))
         with patch('bot.has_route_to', return_value=True), patch.object(bot, 'aioping', mock_aioping), \
+             patch.object(bot, '_dgram_ping', no_dgram), \
              patch('asyncio.open_connection', AsyncMock(return_value=(MagicMock(), writer))) as mock_open:
             self.assertTrue(asyncio.run(bot.run_single_check({"type": "ping", "url": "2606:2800:220:1::1"}))[0])
             self.assertEqual(mock_aioping.ping.call_args.args[0], "2606:2800:220:1::1")
@@ -377,13 +379,12 @@ class TestDnsPinning(unittest.TestCase):
         self.assertEqual(bot._icmp_checksum(packet[:2] + struct.pack("!H", csum) + packet[4:]), 0)
 
     def test_family_restricted_ping(self):
-        mock_aioping = MagicMock()
-        mock_aioping.ping = AsyncMock(return_value=0.01)
+        dgram = AsyncMock(return_value=0.01)
         with patch('bot._query_with_ttl', AsyncMock(return_value=(["93.184.216.34", "2606:2800:220:1::1"], 60))), \
              patch('bot.has_route_to', return_value=True), patch('socket.getaddrinfo', return_value=self.PUBLIC), \
-             patch.object(bot, 'aioping', mock_aioping):
+             patch.object(bot, '_dgram_ping', dgram):
             asyncio.run(bot.run_single_check({"type": "ping", "url": "dual4.example.org", "family": 6}))
-        self.assertEqual(mock_aioping.ping.call_args.args[0], "2606:2800:220:1::1")
+        self.assertEqual(dgram.call_args.args[0], "2606:2800:220:1::1")
         with patch('bot._query_with_ttl', AsyncMock(return_value=(["93.184.216.34"], 60))), \
              patch('socket.getaddrinfo', return_value=self.PUBLIC):
             is_up, details, _ = asyncio.run(bot.run_single_check({"type": "ping", "url": "v4only.example.org", "family": 6}))
@@ -467,14 +468,13 @@ class TestDnsPinning(unittest.TestCase):
         mock_open.assert_not_called()
 
     def test_ping_uses_pinned_ip(self):
-        mock_aioping = MagicMock()
-        mock_aioping.ping = AsyncMock(return_value=0.01)
-        with patch.object(bot, 'aioping', mock_aioping), \
+        dgram = AsyncMock(return_value=0.01)
+        with patch.object(bot, '_dgram_ping', dgram), \
              patch('socket.getaddrinfo', return_value=self.PUBLIC), \
              patch('bot._query_with_ttl', AsyncMock(return_value=(["93.184.216.34"], 60))):
             is_up, _, _ = asyncio.run(bot.run_single_check({"type": "ping", "url": "ping.example.org"}))
         self.assertTrue(is_up)
-        self.assertEqual(mock_aioping.ping.call_args.args[0], "93.184.216.34")
+        self.assertEqual(dgram.call_args.args[0], "93.184.216.34")
 
     def test_title_fetch_does_not_connect_to_rebound_address(self):
         """The async title fetch refuses a private DNS answer before connecting."""

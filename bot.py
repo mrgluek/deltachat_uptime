@@ -88,7 +88,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.11"
+VERSION = "3.3.12"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -161,9 +161,12 @@ _SECRET_QUERY_NAMES = {"token", "key", "secret", "password", "pass", "pwd", "aut
                        "signature", "api_key", "apikey", "access_token", "code"}
 
 
+_LOCAL_ONLY_TARGET_RE = re.compile(r"(?<![\w+.-])tls://[^\s`'\"<>(),;*]+", re.IGNORECASE)
+
+
 def redact_url(text_or_url) -> str:
-    """Remove URL credentials and secret query values from diagnostic text."""
-    text = str(text_or_url)
+    """Remove URL credentials, secret query values and tls:// targets (name and address) from diagnostic text."""
+    text = _LOCAL_ONLY_TARGET_RE.sub("tls://***", str(text_or_url))
     text = re.sub(r"(?<=[a-z0-9+.-]://)[^/\s?#]*@", "", text, flags=re.IGNORECASE)
 
     def redact_query(match):
@@ -1754,8 +1757,10 @@ def _filter_peer_shareable_resources(bot, accid, resources: list[dict], *, scope
     """Applies the peer share scope (/peershare) to local monitors before disclosing them to peers.
     `scope` and `admin_chat` are for callers that have read those settings together with the monitors."""
     scope = scope or database.get_peer_share_scope()
+    # Whatever the scope: a local-only (tls://) monitor is never disclosed
+    resources = [r for r in resources if not database.is_local_only_url(r.get("url"))]
     if scope == "all":
-        return list(resources)
+        return resources
     if scope == "none":
         return []
     allowed = _get_admin_chat_ids(bot, accid, {r.get("dc_chat_id") for r in resources}, admin_chat)
@@ -1923,6 +1928,8 @@ class _PeerRtt:
 async def request_peer_cross_checks(target_dict: dict, timeout: float = 8.0, peers: list[dict] | None = None) -> list[dict]:
     """Broadcasts a cross-check request for one target to the peers (default: all) in 1:1 DMs
     and waits for responses. /ping uses it directly; monitors go through the batched variant."""
+    if database.is_local_only_url(target_dict.get("url")):
+        return []
     if peers is None:
         peers = await asyncio.to_thread(database.get_all_peers)
     url = target_dict.get("url", "")
@@ -2217,6 +2224,8 @@ async def request_peer_cross_checks_batched(target_dict: dict, reporter: str = N
     that did not announce batch support get the old one-target requests). Returns the peers'
     answers for this target, like request_peer_cross_checks."""
     global _cross_check_flush_task
+    if database.is_local_only_url(target_dict.get("url")):
+        return []
     fut = asyncio.get_running_loop().create_future()
     request = (target_dict, fut, reporter)
     grid = _vote_check.get()
@@ -2490,6 +2499,10 @@ async def _answer_batch_cross_check(bot, accid, chat_id: int, req_id: str, targe
 
 
 def _valid_peer_fields(item):
+    """Limits of a target a peer sends (check request, answer, telemetry). A local-only target is refused:
+    no peer can make this node probe, record or mirror one."""
+    if database.is_local_only_url(item.get("url")):
+        return False
     try:
         database.validate_monitor_fields(url=item.get("url"), name=item.get("name"), keyword=item.get("expected_keyword"))
         return True
@@ -2519,6 +2532,8 @@ def _parse_batch_targets(raw) -> list:
 
 async def _peer_cross_check_allowed(resources: list[dict]) -> bool:
     """A failing monitor's URL is only sent to peers if at least one of its chats is within the share scope."""
+    if all(database.is_local_only_url(r.get("url")) for r in resources):
+        return False
     peers = await asyncio.to_thread(database.get_all_peers)
     if not peers or not any(not p.get("is_offline") and _peer_can_check(p, resources[0]) for p in peers):
         return False
@@ -3162,6 +3177,7 @@ def parse_target(target: str) -> tuple[str, str]:
     • http(s)://...        -> http
     • smtp://host[:port]   -> smtp (STARTTLS, port 25 by default; 465 = implicit TLS)
     • imaps://host[:port]  -> imaps (implicit TLS, greeting; port 993 by default)
+    • tls://name@ip:port   -> tls (handshake with SNI "name" to that address; this node only)
     • host:port, [v6]:port -> tcp ("[2a00::1]:443")
     • host, IPv4, IPv6     -> ping ("2a00::1" or "[2a00::1]")"""
     target = target.strip()
@@ -3176,6 +3192,9 @@ def parse_target(target: str) -> tuple[str, str]:
 
     if target.lower().startswith("imaps://"):
         return "imaps", _parse_imaps_target(target)
+
+    if database.is_local_only_url(target):
+        return "tls", _parse_tls_target(target)
 
     bracketed = re.match(r'^\[([^\]]+)\](?::(\d+))?$', target)
     if bracketed:
@@ -3281,9 +3300,55 @@ def _smtp_host_port(url: str) -> tuple[str, int]:
     return host.lower(), int(port) if port else SMTP_DEFAULT_PORT
 
 
+_TLS_TARGET_USAGE = ("TLS targets are `tls://name@ip:port`, e.g. `tls://example.org@192.0.2.1:443` "
+                     "(IPv6 in brackets: `tls://example.org@[2001:db8::1]:443`).")
+_TLS_TARGET_PARTS_RE = re.compile(r"^([^@/?#]+)@(?:\[([^\]]+)\]|([0-9.]+)):([0-9]{1,5})$")
+_SNI_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+
+def _tls_target_parts(target: str) -> tuple[str, str, int]:
+    """(server name, IP address, port) of a tls:// target; IPv6 without brackets. The address is a literal
+    (nothing is resolved) and the name is a host name, not an address (SNI carries names only)."""
+    m = _TLS_TARGET_PARTS_RE.match(target[len("tls://"):])
+    if not m:
+        raise ValueError(_TLS_TARGET_USAGE)
+    name, v6, v4, port = m.group(1).lower().rstrip("."), m.group(2), m.group(3), int(m.group(4))
+    if (len(name) > 253 or not all(_SNI_LABEL_RE.match(label) for label in name.split("."))
+            or _literal_ip(name) or _NUMERIC_HOST_RE.match(name)):
+        raise ValueError("The name before `@` must be a host name, e.g. `example.org`. " + _TLS_TARGET_USAGE)
+    ip = _ipv6_literal(v6) if v6 is not None else _literal_ip(v4)
+    if ip is None:
+        raise ValueError("The address after `@` must be an IP address, not a name. " + _TLS_TARGET_USAGE)
+    if not 1 <= port <= 65535:
+        raise ValueError("Port must be between 1 and 65535.")
+    return name, ip, port
+
+
+def _parse_tls_target(target: str) -> str:
+    """tls://name@ip:port -> canonical form (lower-case name, compressed IPv6)."""
+    name, ip, port = _tls_target_parts(target)
+    return f"tls://{name}@{f'[{ip}]' if ':' in ip else ip}:{port}"
+
+
 def has_tls_certificate(url: str) -> bool:
-    """Targets whose certificate expiry is tracked: HTTPS sites, SMTP and IMAPS servers."""
-    return url.startswith(("https://", "smtp://", "imaps://"))
+    """Targets whose certificate expiry is tracked: HTTPS sites, SMTP, IMAPS and tls:// servers."""
+    return url.startswith(("https://", "smtp://", "imaps://", "tls://"))
+
+
+DEFAULT_CHECK_INTERVAL = 60
+TLS_CHECK_INTERVAL = 900  # a tls:// target is checked less often: every 15 minutes
+
+
+def default_check_interval(check_type: str) -> int:
+    return TLS_CHECK_INTERVAL if check_type == "tls" else DEFAULT_CHECK_INTERVAL
+
+
+def log_name(resource: dict) -> str:
+    """How a monitor is named in the logs: its name or URL, neither for a local-only one (the name may hold
+    the address or the server name); its id stands next to it in those lines."""
+    if database.is_local_only_url(resource.get("url")):
+        return "tls monitor"
+    return resource.get("name") or resource.get("url")
 
 
 def target_type(target: str) -> str:
@@ -4242,6 +4307,8 @@ def _target_host(validated: str, check_type: str) -> str:
         return _smtp_host_port(validated)[0]
     if check_type == "imaps":
         return _imaps_host_port(validated)[0]
+    if check_type == "tls":
+        return _tls_target_parts(validated)[1]  # the address that is connected to, never the server name
     return validated.lower().strip()
 
 
@@ -4552,6 +4619,13 @@ async def check_ssl_expiry(url: str, timeout: float = 10.0) -> tuple[int | None,
             cert = await asyncio.wait_for(imaps_tls_handshake(url, deadline=time.monotonic() + timeout), timeout=timeout)
             exp_ts = _cert_expiry_ts(cert)
             return (exp_ts, None) if exp_ts else (None, "No certificate found")
+        if url.startswith("tls://"):
+            try:
+                cert = await asyncio.wait_for(tls_sni_handshake(url), timeout=timeout)
+            except Exception as e:
+                return None, _tls_error_text(e)
+            exp_ts = _cert_expiry_ts(cert)
+            return (exp_ts, None) if exp_ts else (None, "No certificate found")
         parsed = urlparse(url)
         host = parsed.hostname
         port = parsed.port or 443
@@ -4833,6 +4907,51 @@ async def imaps_tls_handshake(url: str, family: int | None = None, *, deadline: 
                 await writer.wait_closed()
             except Exception:
                 pass
+
+
+TLS_CLOSE_TIMEOUT = 1.0
+
+
+async def tls_sni_handshake(url: str, family: int | None = None) -> dict:
+    """The check of a tls:// target: TCP to its IP address, TLS handshake with its server name (SNI), certificate
+    verified (trusted CA and name), then close. No name is resolved and no application data is sent.
+    Returns the certificate (ssl.getpeercert()). Raises ssl.SSLError / OSError; callers wrap it in wait_for."""
+    name, ip, port = _tls_target_parts(url)
+    writer = await _open_pinned_connection(ip, port, family, ssl=blockcheck.tls_context(), server_hostname=name)
+    try:
+        ssl_obj = writer.get_extra_info("ssl_object")
+        return (ssl_obj.getpeercert() if ssl_obj else None) or {}
+    finally:
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), TLS_CLOSE_TIMEOUT)
+        except Exception:
+            writer.transport.abort()  # a server that never answers the close does not fail or delay the check
+        except asyncio.CancelledError:
+            writer.transport.abort()
+            raise
+
+
+def _tls_error_text(e: Exception) -> str:
+    """A short reason without the address or the server name: the text of most connect and certificate errors
+    holds one of them, and this one is stored, shown and logged."""
+    if isinstance(e, asyncio.TimeoutError):
+        return "Timeout"
+    if isinstance(e, ssl.SSLCertVerificationError):
+        reason = str(getattr(e, "verify_message", None) or "certificate verification failed")
+        if "mismatch" in reason.lower() or "'" in reason:
+            reason = "certificate does not match the server name"
+        return f"SSL: {reason}"
+    if isinstance(e, ssl.SSLError):
+        reason = getattr(e, "reason", None)
+        return f"SSL: {reason.replace('_', ' ').lower()}" if reason else "SSL: handshake failed"
+    if isinstance(e, ConnectionRefusedError):
+        return "Connection refused"
+    if isinstance(e, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return "Connection reset"
+    if isinstance(e, OSError) and e.errno:
+        return os.strerror(e.errno)
+    return "Connection failed"
 
 
 def _cert_expiry_ts(cert: dict) -> int | None:
@@ -5225,6 +5344,15 @@ async def _run_single_check(resource, session, keyword_error_limit):
                 return False, str(e), int((time.time() - start_time) * 1000)
             elapsed_ms = int((marks.get("ready", time.monotonic()) - began) * 1000)   # ends at the greeting
             return True, f"{elapsed_ms} ms", elapsed_ms
+        elif rtype == "tls":
+            try:
+                await asyncio.wait_for(tls_sni_handshake(url, family), timeout=timeout)
+            except (BlockedAddressError, NoIPv6Error, NoAddressForFamilyError):
+                raise  # not a failure of the handshake: handled below, like every other type
+            except Exception as e:
+                return False, _tls_error_text(e), int((time.time() - start_time) * 1000)
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            return True, f"{elapsed_ms} ms", elapsed_ms
         elif rtype == "ping":
             host = url.strip().strip("[]")
             if not (_HOSTNAME_RE.match(host) or _ipv6_literal(host)):
@@ -5590,7 +5718,7 @@ def note_peer_reported_down(peer_node: str, metrics: list[dict]) -> int:
         if not isinstance(m, dict) or m.get("status") not in ("down", "degraded"):
             continue
         u = str(m.get("url") or "")
-        if not u or database.is_node_target_ignored(peer_node, u):
+        if not u or database.is_local_only_url(u) or database.is_node_target_ignored(peer_node, u):
             continue
         checked = m.get("last_checked")
         received = m.get("received_at")
@@ -5768,6 +5896,8 @@ def _quorum_resource_ids_sync(group: list[dict]) -> set:
         return set()
     result = set()
     for r in group:
+        if database.is_local_only_url(r.get("url")):
+            continue   # tls://: this node alone decides, nothing is asked
         if not any(_peer_can_check(p, r) for p in live):
             continue   # nobody who can check this target (smtp/imaps/Yggdrasil): this node decides alone
         chat = r["dc_chat_id"]
@@ -6220,7 +6350,7 @@ async def check_group_task(group, semaphore, session=None):
     if is_up is None:
         # IPv6-only target on a node without IPv6: not an outage, so no retries, alerts or status change
         _count_check(None, None, rep["url"])
-        logger.debug(redact_url(f"Check skipped: {rep['name'] or rep['url']} (id: {rep['id']}) in chat {rep['dc_chat_id']} ({error_msg})"))
+        logger.debug(redact_url(f"Check skipped: {log_name(rep)} (id: {rep['id']}) in chat {rep['dc_chat_id']} ({error_msg})"))
         if error_msg == TCP_UNRELIABLE_MSG:
             await _judge_by_peers(group, rep, error_msg)
         return
@@ -6232,7 +6362,7 @@ async def check_group_task(group, semaphore, session=None):
         for retry in range(1, CHECK_RETRIES + 1):
             for r in group:
                 if not _resource_in_alert(r):
-                    logger.info(redact_url(f"Retry {retry}/2 for resource {r['id']} ({r['name'] or r['url']}) in chat {r['dc_chat_id']}"))
+                    logger.info(redact_url(f"Retry {retry}/2 for resource {r['id']} ({log_name(r)}) in chat {r['dc_chat_id']}"))
             await asyncio.sleep(CHECK_RETRY_GAP)
             res = await check_network_probe(rep, semaphore, session=session)
             if len(res) == 3:
@@ -6247,7 +6377,7 @@ async def check_group_task(group, semaphore, session=None):
         if is_up is None:
             # A retry found out that this node cannot check it (Yggdrasil not set up here): not a failure
             _count_check(None, None, rep["url"])
-            logger.debug(redact_url(f"Check skipped: {rep['name'] or rep['url']} (id: {rep['id']}) in chat {rep['dc_chat_id']} ({error_msg})"))
+            logger.debug(redact_url(f"Check skipped: {log_name(rep)} (id: {rep['id']}) in chat {rep['dc_chat_id']} ({error_msg})"))
             return
 
     # Host Outage Protection: If check failed, verify host internet before marking DOWN
@@ -6255,7 +6385,7 @@ async def check_group_task(group, semaphore, session=None):
         has_internet = await check_host_internet_connectivity()
         if not has_internet:
             logger.warning(
-                redact_url(f"Host internet outage detected! Suppressing DOWN check result for {rep['name'] or rep['url']} in chat {rep['dc_chat_id']}")
+                redact_url(f"Host internet outage detected! Suppressing DOWN check result for {log_name(rep)} in chat {rep['dc_chat_id']}")
             )
             return
 
@@ -6365,12 +6495,14 @@ async def check_group_task(group, semaphore, session=None):
     if quorum_group and votes is not None:
         _note_vote_decision(vote_key, votes, peer_results, quorum_changed, previous_vote)
 
-    _count_check(is_up, latency_ms, rep.get("name") or rep["url"])  # the result after retries
+    _count_check(is_up, latency_ms, log_name(rep))  # the result after retries
 
     # One transaction for the whole check: every monitor of this target + the local measurement
     status_str = check_status(is_up)
     updates = [_status_update_for(r, outcomes[r["id"]][0], outcomes[r["id"]][1], latency_ms) for r in group]
-    await run_db(database.record_check_results, updates, (rep["url"], local_node, status_str, latency_ms, error_msg))
+    measurement = (None if database.is_local_only_url(rep["url"])
+                   else (rep["url"], local_node, status_str, latency_ms, error_msg))
+    await run_db(database.record_check_results, updates, measurement)
     if locally_degraded != was_locally_degraded or any(r.get("status") != u["status"] for r, u in zip(group, updates)):
         _schedule_peer_metrics_delta()
 
@@ -6385,12 +6517,12 @@ async def check_group_task(group, semaphore, session=None):
         changed = r.get("status") != ("up" if r_up else "down")
         shown, local_word = ("UP" if r_up else "DOWN"), check_status(is_up).upper()
         logger.log(logging.INFO if (changed or not r_up or not is_up or locally_degraded) else logging.DEBUG,
-                   redact_url(f"Check result: {r['name'] or r['url']} (id: {r['id']}) in chat {r['dc_chat_id']} -> {shown}"
+                   redact_url(f"Check result: {log_name(r)} (id: {r['id']}) in chat {r['dc_chat_id']} -> {shown}"
                    f"{'' if shown == local_word else ' by quorum, locally ' + local_word} ({r_err})"))
         await handle_check_result(r, r_up, r_err, latency_ms=latency_ms, status_written=True)
 
     # Check SSL Certificate Expiry for HTTPS, SMTP and IMAPS targets (at most once per hour)
-    if rep.get("type") in ("http", "smtp", "imaps") and has_tls_certificate(rep.get("url", "")):
+    if rep.get("type") in ("http", "smtp", "imaps", "tls") and has_tls_certificate(rep.get("url", "")):
         now = int(time.time())
         ssl_last_checked = rep.get("ssl_last_checked") or 0
         if now - ssl_last_checked >= 3600:
@@ -6799,7 +6931,7 @@ async def check_stale_downtime_notifications(resource, now: int):
 
     if stale_level >= 14 and now - (res.get("stale_warning_at") or 0) >= STALE_CLEANUP_GRACE \
             and await asyncio.to_thread(_is_stale_for, res_id, 30, now):
-        logger.warning(redact_url(f"Resource {res_id} ({res_name}) in chat {dc_chat_id} has been down for 30 days. Auto-removing from monitoring..."))
+        logger.warning(redact_url(f"Resource {res_id} ({log_name(res)}) in chat {dc_chat_id} has been down for 30 days. Auto-removing from monitoring..."))
         await asyncio.to_thread(database.delete_resource, dc_chat_id, res_id)
         await _send_stale_message(dc_chat_id, (
             f"🗑️ **Auto-Cleanup (30 Days Unreachable)**\n\n"
@@ -6960,6 +7092,8 @@ def _due_vote_grid_ticks(resources, now, monotonic_now, bootstrap_tick, retry_at
     """Select grid work independently of the phases of the regular monitor checks."""
     ticks = {}
     for r in resources:
+        if database.is_local_only_url(r.get("url")):
+            continue
         key = _cross_check_key(r)
         if now < retry_at.get(key, 0):
             continue
@@ -7154,7 +7288,9 @@ async def monitoring_scheduler_loop():
                         current_bucket = (now % interval) // 5
                         
                         if last_checked == 0:
-                            is_due = (current_bucket == slot_bucket)
+                            # The first check is within a minute, however long the interval
+                            window = min(interval, 60)
+                            is_due = (now % window) // 5 == (slot_offset % window) // 5
                         else:
                             is_due = (now - last_checked >= interval) and (current_bucket == slot_bucket or now - last_checked >= interval + 15)
                         
@@ -7324,7 +7460,13 @@ def _votes_html(r: dict) -> str:
             f'🛰️ Last vote: {html.escape(format_votes(votes))}</div>')
 
 
+def _public_rows(rows) -> list:
+    """What the public status page may show: nothing of a local-only (tls://) target, not even its name."""
+    return [r for r in rows or [] if not database.is_local_only_url(r.get("url"))]
+
+
 def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, uptimes_map=None, partial_outages=None) -> str:
+    resources, partial_outages = _public_rows(resources), _public_rows(partial_outages)
     total_monitors = len(resources)
     up_monitors = sum(1 for r in resources if r["status"] == "up")
     down_monitors = sum(1 for r in resources if r["status"] == "down")
@@ -7494,6 +7636,10 @@ def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, upt
             
             # Fetch affected services for this incident
             events = database.get_incident_downtime_events(inc_id)
+            public_events = _public_rows(events)
+            if events and not public_events:
+                continue  # an incident of local-only targets only
+            events = public_events
             affected_services_html = ""
             if events:
                 service_items = []
@@ -7549,7 +7695,7 @@ def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, upt
                     </div>
                 </div>
                 """
-        incidents_html = f"""
+        incidents_html = "" if not inc_items else f"""
         <h3 class="monitors-title" style="margin-top: 2rem;">📋 Recent Incidents</h3>
         <div class="monitors-grid">
             {inc_items}
@@ -7976,7 +8122,7 @@ async def handle_status_page(request):
             except Exception:
                 pass
 
-        resources = await run_db(database.get_resources, chat_id)
+        resources = _public_rows(await run_db(database.get_resources, chat_id))
         incidents = await run_db(database.get_recent_incidents, chat_id, 5)
 
         # Calculate average uptime using single batch query
@@ -8753,6 +8899,12 @@ def _status_delta_json(state: dict, prev: dict, record: dict, limit: int, info_l
     return encoded
 
 
+def _status_app_text(resource: dict, value: str) -> str:
+    """A monitor's name or URL in the chat's status app: the chat that added a tls:// target may see it, so
+    it is not masked there as it is in logs."""
+    return value if database.is_local_only_url(resource.get("url")) else redact_url(value)
+
+
 def build_status_state(chat_id: int, *, chat_name: str | None = None) -> dict:
     """Read a full snapshot without RPC calls or writes (chat name is cached at delivery)."""
     now = int(time.time())
@@ -8769,7 +8921,8 @@ def build_status_state(chat_id: int, *, chat_name: str | None = None) -> dict:
         if status in counts:
             counts[status] += 1
         monitors.append({
-            "id": r["id"], "name": redact_url(r.get("name") or r["url"]), "type": r["type"], "url": redact_url(r["url"]),
+            "id": r["id"], "name": _status_app_text(r, r.get("name") or r["url"]), "type": r["type"],
+            "url": _status_app_text(r, r["url"]),
             "status": status, "since": (r.get("degraded_since") if status == "partial" else r.get("last_changed")) or None,
             "uptime30": float(uptimes.get(r["id"], 100.0)),
             "nodes": [{key: v.get(key) for key in ("node", "status", "latency_ms", "error")}
@@ -10792,6 +10945,7 @@ def help_command(bot, accid, event):
         f"  • `smtp://mail.example.com` (SMTP: STARTTLS + certificate, port 25; `:465` = TLS)\n"
         f"  • `imaps://mail.example.com` (IMAPS: TLS + greeting + certificate, port 993)\n"
         f"  • `example.com:22` (TCP Port)\n"
+        f"  • `tls://example.org@192.0.2.1:443` (TLS check with a chosen server name; this node only, every 15 min)\n"
         f"  • `example.com` (ICMP Ping)\n"
         f"  • `2a00::1`, `[2a00::1]:443` (IPv6: ping, TCP port)\n"
         f"/remove <id|url> (or reply /remove) — Stop monitoring a resource\n"
@@ -11106,6 +11260,7 @@ def ping_command(bot, accid, event):
                  "• `/ping imaps://chatmail.uk` (IMAPS: TLS + greeting + certificate)\n"
                  "• `/ping example.com:443` (TCP Port)\n"
                  "• `/ping [2606:4700:4700::1111]:443` (TCP Port, IPv6)\n"
+                 "• `/ping tls://example.org@192.0.2.1:443` (TLS check with a chosen server name)\n"
                  "• `/ping -6 example.com` (only over IPv6; `-4` only over IPv4)"
         ))
         return
@@ -11169,6 +11324,9 @@ def ping_command(bot, accid, event):
             cross_check_task = None
             peers = await asyncio.to_thread(database.get_all_peers)
             # Ad-hoc targets from non-admin users are only shown to peers when sharing is unrestricted
+            local_only = database.is_local_only_url(validated_url)
+            if local_only:
+                peers = []  # no peer is asked about a tls:// target
             if peers and (database.get_peer_share_scope() == "all" or (is_admin_user and database.get_peer_share_scope() != "none")):
                 cross_check_task = asyncio.create_task(request_peer_cross_checks(synth_r, timeout=6.5))
 
@@ -11255,6 +11413,8 @@ def ping_command(bot, accid, event):
 
             if ssl_info:
                 lines.append(f"🔒 SSL Cert: {ssl_info}")
+            if local_only:
+                lines.append("🏠 Checked by this node only; the target is not shared with other nodes.")
 
             if peer_responses or (peers and local_node):
                 lines.append("\n🛰️ **Multi-Region Check:**")
@@ -11377,6 +11537,14 @@ def gping_command(bot, accid, event):
             asyncio.run(_do_gping())
 
 
+def _interval_note(check_type: str) -> str:
+    """The last line of the /add reply."""
+    if check_type != "tls":
+        return "Checking once a minute."
+    return (f"Checking every {format_every(TLS_CHECK_INTERVAL)}, by this node only: the address and name are "
+            "not shared with other nodes or shown on the public status page.")
+
+
 @dc_cli.on(events.NewMessage(command="/add"))
 @command_budget
 def add_command(bot, accid, event):
@@ -11392,7 +11560,8 @@ def add_command(bot, accid, event):
                  "• `/add imaps://chatmail.uk IMAP` (IMAPS: TLS + greeting + certificate)\n"
                  "• `/add google.com:443 Google TCP` (TCP)\n"
                  "• `/add google.com Google Ping` (Ping)\n"
-                 "• `/add 2a00::1 Server` / `/add [2a00::1]:22 SSH` (IPv6 ping / TCP)"
+                 "• `/add 2a00::1 Server` / `/add [2a00::1]:22 SSH` (IPv6 ping / TCP)\n"
+                 "• `/add tls://example.org@192.0.2.1:443 TLS` (TLS check with a chosen server name, this node only)"
         ))
         return
         
@@ -11435,8 +11604,8 @@ def add_command(bot, accid, event):
 
     def finish_add(name):
         try:
-            res_id = database.add_resource(msg.chat_id, url, name, check_type, expected_keyword=expected_keyword,
-                                           added_by=sender, limits=not is_admin)
+            res_id = database.add_resource(msg.chat_id, url, name, check_type, default_check_interval(check_type),
+                                           expected_keyword=expected_keyword, added_by=sender, limits=not is_admin)
         except ValueError as exc:
             _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ {exc}"))
             return
@@ -11454,7 +11623,7 @@ def add_command(bot, accid, event):
                  f"🖥️ Name: **{name}**\n"
                  f"🔗 Target: `{url}`\n"
                  f"⚙️ Type: `{check_type.upper()}`{kw_line}\n"
-                 f"🕒 Checking once a minute.{_no_ipv6_note(url, check_type)}"
+                 f"🕒 {_interval_note(check_type)}{_no_ipv6_note(url, check_type)}"
         ))
 
     if not name and check_type == "http":
@@ -11919,7 +12088,9 @@ def alertmode_command(bot, accid, event):
 
     live_peers = [p for p in database.get_all_peers() if not p.get("is_offline")]
     resources = database.get_resources(msg.chat_id)
-    shared = _filter_peer_shareable_resources(bot, accid, resources) if resources else [{"dc_chat_id": msg.chat_id}]
+    shareable = [r for r in resources if not database.is_local_only_url(r.get("url"))]
+    local_only = len(resources) - len(shareable)
+    shared = _filter_peer_shareable_resources(bot, accid, shareable) if shareable else [{"dc_chat_id": msg.chat_id}]
     node_count = len(live_peers) + 1
     majority = node_count // 2 + 1
 
@@ -11933,9 +12104,11 @@ def alertmode_command(bot, accid, event):
         )
         if node_count < 2:
             reply += "⚠️ _No live peers right now: this node decides alone until a peer is back._\n\n"
-        elif resources and not shared:
+        elif shareable and not shared:
             reply += ("⚠️ _This chat's monitors are not shared with peers (`/peershare`), "
                       "so this node decides alone for them._\n\n")
+        if local_only:
+            reply += f"🏠 _{local_only} `tls://` monitor(s) are always decided by this node alone._\n\n"
     else:
         reply += ("Only this node's checks decide whether a target is down. Peers' results are still "
                   "shown in alerts when they were asked.\n\n")
@@ -12190,7 +12363,9 @@ def sync_command(bot, accid, event):
             return
         last_sync_times[msg.chat_id] = now
 
-    resources = database.get_resources(msg.chat_id)
+    # tls:// monitors are in neither the readable list nor the block: other bots read this message
+    all_resources = database.get_resources(msg.chat_id)
+    resources = [r for r in all_resources if not database.is_local_only_url(r.get("url"))]
     sync_list = []
     for r in resources:
         sync_list.append({
@@ -12210,7 +12385,9 @@ def sync_command(bot, accid, event):
             line = f"• `{r['url']}` ({r['name']}) [{r['type'].upper()}]"
             reply += _PROTOCOL_MARKER.sub(r"［\1", line) + "\n"
     else:
-        reply += "_No resources monitored._\n"
+        reply += "_No resources monitored._\n" if not all_resources else "_Nothing to synchronize._\n"
+    if len(all_resources) > len(sync_list):
+        reply += f"\n_{len(all_resources) - len(sync_list)} local-only monitor(s) are not synchronized._\n"
 
     reply += f"\n[UPTIME_BOT_SYNC_DATA]\n{sync_data}\n[/UPTIME_BOT_SYNC_DATA]"
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))

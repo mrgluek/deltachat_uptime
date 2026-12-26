@@ -1072,6 +1072,14 @@ def target_host(url: str) -> str:
     return url.rstrip(".")
 
 
+def is_local_only_url(url) -> bool:
+    """Whether a target (or a value received as one) is one this node tells nobody about: a tls:// target.
+    Neither its address, its server name nor its monitor name goes to peers, sources, other bots or the public
+    status page, and nothing received from them can create one. Judged by the URL, so a wrong or missing type
+    in a row or a message changes nothing."""
+    return str(url or "").strip().lower().startswith("tls://")
+
+
 # An HTTP(S) URL with an empty path and the same URL with "/" are one target. Nothing else is merged.
 _HTTP_ROOT_RE = re.compile(r'^(https?://[^/?#]+)/?([?#].*)?\Z', re.IGNORECASE | re.DOTALL)
 
@@ -3069,7 +3077,7 @@ def save_probe_targets_batch(targets: list[dict], source_peer: str = None, max_p
                 validate_monitor_fields(url=url, name=item.get("name"), keyword=item.get("expected_keyword"))
             except ValueError:
                 continue
-            if not url or target_matches_ignore(url, ignore_patterns):
+            if not url or is_local_only_url(url) or target_matches_ignore(url, ignore_patterns):
                 continue
             if url not in known_urls:
                 if (url not in active_urls and total_slots <= 0) or (new_slots is not None and new_slots <= 0):

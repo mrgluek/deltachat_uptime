@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.10] - 2026-12-26
+
+Nodes on 3.3.9 and this release work together in both directions; the wire format and the database schema are unchanged, and no `.env` change is needed.
+
+### Fixed
+- `/add` and `/sync` no longer accept `https://example.org` and `https://example.org/` in one chat as two monitors: an HTTP(S) URL with an empty path and the same URL with `/` count as one target (same scheme, host, port and query). A trailing slash after a path (`/a` and `/a/`), `http` and `https`, and other target types stay as before. `/remove`, `/keyword`, `/pause` and `/resume` find a monitor by either form, also when the URL has a query. Stored URLs are not changed, and existing duplicates are not deleted: `/remove <id>` removes the extra one.
+
 ## [3.3.9] - 2026-12-25
 
 Nodes on 3.3.8 and this release work together in both directions; the wire format and the database schema are unchanged, and no `.env` change is needed. Upgrading deletes nothing more than before.

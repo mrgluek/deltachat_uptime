@@ -117,6 +117,25 @@ function render(state) {
 // a delta against the previous stored update.
 const newer = state => !currentState || (state && (state.generated_at || 0) >= (currentState.generated_at || 0));
 // DELTA-BEGIN
+// Version 7 payloads send the node names once (node_names) and per monitor one status character per name ("."
+// for no vote) in "ns", latencies in "nl" and error texts in "ne". Expanded to the long form on receipt, so a
+// later payload with other names does not change what is already held.
+const NODE_STATUS = {u: "up", d: "down", g: "degraded", "?": "unknown", x: "unstable"};
+function expandNodes(payload) {
+  if (!payload || !Array.isArray(payload.node_names)) return payload;
+  const {node_names: names, ...expanded} = payload;
+  const expand = monitor => {
+    if (!monitor || typeof monitor.ns !== "string") return monitor;
+    const {ns, nl, ne, ...full} = monitor;
+    full.nodes = [];
+    for (let i = 0; i < ns.length; i++) {
+      if (ns[i] !== ".") full.nodes.push({node: names[i], status: NODE_STATUS[ns[i]], latency_ms: nl?.[i] ?? null, error: ne?.[i] ?? null});
+    }
+    return full;
+  };
+  for (const key of ["monitors", "chg"]) if (Array.isArray(expanded[key])) expanded[key] = expanded[key].map(expand);
+  return expanded;
+}
 // Any member of the chat can send an update. One dated ahead of this device would hide every later real one, so
 // it is not taken over a state that is not, and gives way to any that is not. A device with a slow clock sees
 // every state as ahead and orders them as usual.
@@ -135,7 +154,8 @@ function mergeDelta(current, delta) {
 }
 // Apply a delta only when we hold a state at least as new as its base and it is newer than ours;
 // if its base is newer than what we hold we missed an update: wait for the next snapshot.
-function acceptPayload(payload) {
+function acceptPayload(wire) {
+  const payload = expandNodes(wire);
   if (!payload || (currentState && ahead(payload) && !ahead(currentState))) return;
   if (payload.delta) {
     if (!currentState) return;

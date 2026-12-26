@@ -1008,13 +1008,22 @@ _canary_last_checked = 0.0
 _canary_last_result = True
 _host_outage_active = False
 
-async def _test_single_canary(host: str, port: int, timeout: float) -> bool:
+# A root NS query as DNS over TCP wants it (length first), for where a connect alone proves nothing
+_CANARY_DNS_QUERY = bytes.fromhex("0011" "0000" "0100" "0001" "0000" "0000" "0000" "00" "0002" "0001")
+
+async def _test_single_canary(host: str, port: int, timeout: float, need_reply: bool = False) -> bool:
     try:
-        _, writer = await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port),
             timeout=timeout
         )
-        writer.close()
+        try:
+            if need_reply:
+                writer.write(_CANARY_DNS_QUERY)
+                await writer.drain()
+                await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
+        finally:
+            writer.close()
         try:
             await writer.wait_closed()
         except Exception:
@@ -1035,7 +1044,9 @@ async def check_host_internet_connectivity(timeout: float = 2.5, max_age: float 
         if time.time() - _canary_last_checked < max_age:
             return _canary_last_result
             
-        tasks = [_test_single_canary(host, port, timeout) for host, port in CANARY_TARGETS]
+        await ensure_tcp_selftest()
+        need_reply = not tcp_is_reliable()   # TCP self-test: every connect succeeds here
+        tasks = [_test_single_canary(host, port, timeout, need_reply) for host, port in CANARY_TARGETS]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         is_online = any(r is True for r in results)
         
@@ -3612,7 +3623,9 @@ async def ensure_icmp_selftest() -> None:
 TCP_UNRELIABLE_MSG = "TCP port check not reliable on this node (connects to unused addresses succeed)"
 TCP_ANCHORS = ("192.0.2.1", "198.51.100.1", "203.0.113.1")
 TCP_SELFTEST_INTERVAL = 720.0    # seconds between passes (12 min)
+TCP_SELFTEST_RETRY = 30.0        # ... and after a pass that proved nothing (network down or not up yet)
 _tcp_selftest_ok = None          # None: no verdict, True: healthy, False: connects are faked (abstain)
+_tcp_selftest_inconclusive = False  # the last pass proved nothing
 _tcp_selftest_at = None          # monotonic time the last pass started
 _tcp_selftest_task = None
 _tcp_selftest_runs = 0
@@ -3632,22 +3645,26 @@ def tcp_is_reliable() -> bool:
 
 
 async def tcp_selftest_pass() -> bool | None:
-    """One connect to each anchor. False: two or more accepted (connects are faked). True: none did.
-    None: exactly one did, which may be a real host using that address here: the verdict stays."""
-    accepted = sum(await asyncio.gather(*(_anchor_tcp_ok(ip) for ip in TCP_ANCHORS)))
+    """One connect to each anchor and, at the same moment, to each public address of the ICMP self-test.
+    False: two or more anchors accepted (connects are faked). True: no anchor did and a public address did,
+    so the network is up and connects mean something. None: nothing proved, the verdict stays: no public
+    address answered (network down or not up yet), or exactly one anchor did (maybe a real host here)."""
+    results = await asyncio.gather(*(_anchor_tcp_ok(ip) for ip in TCP_ANCHORS + ICMP_ANCHORS))
+    accepted, online = sum(results[:len(TCP_ANCHORS)]), any(results[len(TCP_ANCHORS):])
     if accepted >= 2:
         return False
-    return True if accepted == 0 else None
+    return True if accepted == 0 and online else None
 
 
 async def _run_tcp_selftest() -> None:
-    global _tcp_selftest_ok, _tcp_selftest_runs
+    global _tcp_selftest_ok, _tcp_selftest_runs, _tcp_selftest_inconclusive
     _tcp_selftest_runs += 1
     try:
         result = await tcp_selftest_pass()
     except Exception as e:
         logger.debug(f"TCP self-test failed to run: {e}")
         return
+    _tcp_selftest_inconclusive = result is None
     if result is None:
         return
     was = _tcp_selftest_ok
@@ -3662,18 +3679,20 @@ async def _run_tcp_selftest() -> None:
 
 
 async def ensure_tcp_selftest() -> None:
-    """Called before a TCP port check; scheduled like ensure_icmp_selftest: the first call waits for the pass,
-    later ones start it in the background once per interval, however many targets call this."""
+    """Called before a TCP port check and the outage canary. While there is no verdict, callers wait for the
+    pass; after it, passes start in the background. At most one per interval (TCP_SELFTEST_RETRY after a
+    pass that proved nothing), however many targets call this."""
     global _tcp_selftest_at, _tcp_selftest_task
     if _tcp_reliable_override() is not None:
         return
     now = time.monotonic()
     if _tcp_selftest_task is None or _tcp_selftest_task.done():
-        if _tcp_selftest_at is None or now - _tcp_selftest_at >= TCP_SELFTEST_INTERVAL:
+        interval = TCP_SELFTEST_RETRY if _tcp_selftest_inconclusive else TCP_SELFTEST_INTERVAL
+        if _tcp_selftest_at is None or now - _tcp_selftest_at >= interval:
             _tcp_selftest_at = now
             _tcp_selftest_task = asyncio.ensure_future(_run_tcp_selftest())
     if _tcp_selftest_ok is None and _tcp_selftest_task is not None:
-        await asyncio.shield(_tcp_selftest_task)   # first answer only
+        await asyncio.shield(_tcp_selftest_task)   # no verdict yet
 
 
 class PingSocketUnavailable(Exception):
@@ -5589,9 +5608,14 @@ def note_peer_reported_down(peer_node: str, metrics: list[dict]) -> int:
         down_urls.discard(url)  # the last vote did not confirm this node's report
     if not down_urls:
         return 0
+    tcp_judged = tcp_is_reliable()
     for r in database.get_resources_by_urls(down_urls):
-        if r["url"] in marked or r.get("status") != "up" or r.get("alert_state") not in (None, "up"):
+        if r["url"] in marked or r.get("alert_state") not in (None, "up"):
             continue  # DOWN/DEGRADED targets are re-voted by their regular checks anyway
+        # "unknown": a TCP monitor added while this node does not judge TCP has no result of its own
+        if r.get("status") != "up" and not (r.get("status") == "unknown" and r.get("type") == "tcp"
+                                            and not tcp_judged):
+            continue
         if now < (r.get("maintenance_until") or 0):
             continue
         chat = r["dc_chat_id"]
@@ -6089,6 +6113,68 @@ def _resource_in_alert(resource):
     return resource["status"] == "down" or resource.get("alert_state") in ("degraded", "down")
 
 
+def _note_vote_decision(vote_key, votes: list[dict], peer_results, quorum_changed: bool, previous_vote) -> None:
+    """A vote whose decision or a monitor's state changed is asked again soon: the revote steps start over."""
+    cached = _vote_cache.get(vote_key)
+    if cached and cached.results is peer_results:
+        decision = decide_quorum(votes)
+        if quorum_changed or (cached.decision is not None and cached.decision != decision):
+            cached.step = 0
+            if cached is previous_vote:
+                cached.anchor = time.time()
+        cached.decision = decision
+
+
+async def _judge_by_peers(group, rep, error_msg: str) -> None:
+    """This node abstains on the target (TCP self-test), so only the peers can say how it is. A quorum
+    monitor that is in alert, or that a peer reports DOWN, is put to the vote with no result of this node.
+    Two or more peer votes decide as usual. A single one can end an alert (UP) but starts none, and without
+    any the monitor keeps its state."""
+    in_alert = any(_resource_in_alert(r) for r in group)
+    reported_by = None if in_alert else _take_peer_suspect(rep)
+    if not in_alert and not reported_by:
+        return
+    quorum_ids = await _quorum_resource_ids(group)
+    quorum_group = [r for r in group if r["id"] in quorum_ids]
+    if not quorum_group:
+        return
+    vote_key = _cross_check_key(rep)
+    previous_vote = _vote_cache.get(vote_key)
+    try:
+        peer_results = await collect_peer_votes(rep, None, periodic=in_alert, reporter=reported_by)
+    except Exception as ex:
+        logger.warning(redact_url(f"Error during peer cross-check: {ex}"))
+        return
+    finally:
+        if grid := _vote_check.get():
+            grid.ready.set()
+    if peer_results is None:
+        return
+    votes = build_votes(database.get_local_node_name(), None, None, error_msg, peer_results)
+    newly_unstable = note_vote_outliers(rep["url"], votes)
+    if newly_unstable:
+        asyncio.create_task(notify_unstable_nodes(newly_unstable))
+    votes = mask_unstable_votes(votes)
+    if reported_by:
+        note_lone_reporter(rep["url"], reported_by, votes)
+    voters = [v["status"] for v in votes if v["status"] in VOTING_STATUSES]
+    if len(voters) < 2 and voters != ["up"]:
+        return
+    votes_json = json.dumps(votes)
+    outcomes, quorum_changed = [], False
+    for r in quorum_group:
+        previous = "down" if r["status"] == "down" else (r.get("alert_state") or "up")
+        state = await apply_quorum_state(r, votes, votes_json)
+        quorum_changed |= state != previous
+        summary = None if state == "up" else f"{error_msg} — {_votes_summary(votes)}"
+        outcomes.append((r, state != "down", summary))
+    _note_vote_decision(vote_key, votes, peer_results, quorum_changed, previous_vote)
+    await run_db(database.record_check_results,
+                 [_status_update_for(r, is_up, err) for r, is_up, err in outcomes], None)
+    for r, is_up, err in outcomes:
+        await handle_check_result(r, is_up, err, status_written=True)
+
+
 async def check_group_task(group, semaphore, session=None):
     groups = collections.defaultdict(list)
     for resource in group:
@@ -6134,6 +6220,8 @@ async def check_group_task(group, semaphore, session=None):
         # IPv6-only target on a node without IPv6: not an outage, so no retries, alerts or status change
         _count_check(None, None, rep["url"])
         logger.debug(redact_url(f"Check skipped: {rep['name'] or rep['url']} (id: {rep['id']}) in chat {rep['dc_chat_id']} ({error_msg})"))
+        if error_msg == TCP_UNRELIABLE_MSG:
+            await _judge_by_peers(group, rep, error_msg)
         return
 
     # Retry logic: retry if check failed and at least one resource in the group was not already
@@ -6273,14 +6361,8 @@ async def check_group_task(group, semaphore, session=None):
                                           and decide_quorum(votes) == "up"
                                           and all(outcomes[r["id"]][0] and r.get("alert_state") == "up"
                                                   for r in quorum_group)), peer_results)
-    cached = _vote_cache.get(vote_key)
-    if quorum_group and votes is not None and cached and cached.results is peer_results:
-        decision = decide_quorum(votes)
-        if quorum_changed or (cached.decision is not None and cached.decision != decision):
-            cached.step = 0
-            if cached is previous_vote:
-                cached.anchor = time.time()
-        cached.decision = decision
+    if quorum_group and votes is not None:
+        _note_vote_decision(vote_key, votes, peer_results, quorum_changed, previous_vote)
 
     _count_check(is_up, latency_ms, rep.get("name") or rep["url"])  # the result after retries
 

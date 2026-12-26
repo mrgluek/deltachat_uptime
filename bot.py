@@ -32,6 +32,7 @@ import html
 import re
 import socket
 import struct
+import sys
 import shlex
 import statistics
 import secrets
@@ -2802,6 +2803,7 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
     # 1. Local chat resources within the share scope (names are not disclosed)
     shared_metrics = []
     shared_urls = set()
+    tcp_judged = tcp_is_reliable()
     for r in resources:
         url = r.get("url")
         if not url or url in shared_urls:
@@ -2816,6 +2818,10 @@ async def broadcast_telemetry_to_peers(*, rt_delta=False):
             "latency_ms": r.get("last_latency_ms"),
             "last_checked": r.get("last_checked") or now
         })
+        item = shared_metrics[-1]
+        if not tcp_judged and item["type"] == "tcp" and item["status"] != "paused":
+            # The stored state is not judged here any more (TCP self-test): do not report it as a result
+            item.update(status="skip", latency_ms=None)
 
     ygg_urls = {m["url"] for m in shared_metrics if _target_needs_ygg(m)}   # once per tick, not per peer
     has_capped_types = bool(ygg_urls) or any(m["type"] in PEER_CHECK_CAPS for m in shared_metrics)
@@ -3598,6 +3604,78 @@ async def ensure_icmp_selftest() -> None:
         await asyncio.shield(_icmp_selftest_task)   # first answer only
 
 
+# Runtime TCP self-test (3.3.10): on some hosts (a container VM with a userspace network stack) every outgoing
+# connect "succeeds" at once, whatever the address, so a plain TCP port check says UP for a dead target.
+# The addresses below are reserved for documentation (RFC 5737, one from each of the three blocks) and lead
+# nowhere: a connect to them is refused or times out on a healthy host. Only the plain `tcp` type rests on a
+# bare connect; HTTP, SMTP and IMAPS wait for a reply (TLS where used), so they keep running.
+TCP_UNRELIABLE_MSG = "TCP port check not reliable on this node (connects to unused addresses succeed)"
+TCP_ANCHORS = ("192.0.2.1", "198.51.100.1", "203.0.113.1")
+TCP_SELFTEST_INTERVAL = 720.0    # seconds between passes (12 min)
+_tcp_selftest_ok = None          # None: no verdict, True: healthy, False: connects are faked (abstain)
+_tcp_selftest_at = None          # monotonic time the last pass started
+_tcp_selftest_task = None
+_tcp_selftest_runs = 0
+
+
+def _tcp_reliable_override() -> bool | None:
+    """TCP_RELIABLE=0 forces the abstain, =1 checks TCP ports without the self-test; unset: self-test."""
+    value = os.environ.get("TCP_RELIABLE", "").strip().lower()
+    if value in ("0", "false", "no"):
+        return False
+    return True if value in ("1", "true", "yes", "on") else None
+
+
+def tcp_is_reliable() -> bool:
+    forced = _tcp_reliable_override()
+    return _tcp_selftest_ok is not False if forced is None else forced
+
+
+async def tcp_selftest_pass() -> bool | None:
+    """One connect to each anchor. False: two or more accepted (connects are faked). True: none did.
+    None: exactly one did, which may be a real host using that address here: the verdict stays."""
+    accepted = sum(await asyncio.gather(*(_anchor_tcp_ok(ip) for ip in TCP_ANCHORS)))
+    if accepted >= 2:
+        return False
+    return True if accepted == 0 else None
+
+
+async def _run_tcp_selftest() -> None:
+    global _tcp_selftest_ok, _tcp_selftest_runs
+    _tcp_selftest_runs += 1
+    try:
+        result = await tcp_selftest_pass()
+    except Exception as e:
+        logger.debug(f"TCP self-test failed to run: {e}")
+        return
+    if result is None:
+        return
+    was = _tcp_selftest_ok
+    _tcp_selftest_ok = result
+    if result is False and was is not False:
+        logger.warning("TCP self-test: connects to unused documentation addresses (%s) succeed, so a connect proves "
+                       "nothing here: TCP port targets are not checked on this node (it abstains in votes) until "
+                       "they fail again. TCP_RELIABLE=1 checks them anyway.", ", ".join(TCP_ANCHORS))
+    elif result is True and was is False:
+        logger.warning("TCP self-test: connects to unused addresses fail again: TCP port targets are checked "
+                       "again on this node.")
+
+
+async def ensure_tcp_selftest() -> None:
+    """Called before a TCP port check; scheduled like ensure_icmp_selftest: the first call waits for the pass,
+    later ones start it in the background once per interval, however many targets call this."""
+    global _tcp_selftest_at, _tcp_selftest_task
+    if _tcp_reliable_override() is not None:
+        return
+    now = time.monotonic()
+    if _tcp_selftest_task is None or _tcp_selftest_task.done():
+        if _tcp_selftest_at is None or now - _tcp_selftest_at >= TCP_SELFTEST_INTERVAL:
+            _tcp_selftest_at = now
+            _tcp_selftest_task = asyncio.ensure_future(_run_tcp_selftest())
+    if _tcp_selftest_ok is None and _tcp_selftest_task is not None:
+        await asyncio.shield(_tcp_selftest_task)   # first answer only
+
+
 class PingSocketUnavailable(Exception):
     """This node may not open an unprivileged ICMP socket (see _dgram_ping)."""
 
@@ -3618,7 +3696,8 @@ async def _dgram_ping(ip: str, timeout: float) -> float:
     aioping needs a raw socket (root / CAP_NET_RAW), which hosted containers often do not grant, and
     slim images have no ping binary. A "ping socket" (SOCK_DGRAM + IPPROTO_ICMP) needs neither: Linux
     allows it for the groups in net.ipv4.ping_group_range (Docker sets it to all groups since 20.10),
-    macOS always. The kernel sets the echo id itself and hands this socket only the replies to it.
+    macOS always. Linux sets the echo id itself and hands this socket only the replies to it; macOS sends
+    the id given here, and concurrent checks with id 0 can lose replies there, so it is random and never 0.
     Raises PingSocketUnavailable if the socket cannot be opened, asyncio.TimeoutError, or OSError."""
     is6 = ":" in ip
     try:
@@ -3630,11 +3709,12 @@ async def _dgram_ping(ip: str, timeout: float) -> float:
         sock.setblocking(False)
         echo_req, echo_reply = (128, 129) if is6 else (8, 0)
         seq = secrets.randbelow(0x10000)
+        ident = 1 + secrets.randbelow(0xFFFF)
         payload = secrets.token_bytes(16)  # matched in the reply, so a stray reply cannot count
-        header = struct.pack("!BBHHH", echo_req, 0, 0, 0, seq)
+        header = struct.pack("!BBHHH", echo_req, 0, 0, ident, seq)
         # The ICMPv6 checksum covers an IPv6 pseudo header and is always filled in by the kernel
         csum = 0 if is6 else _icmp_checksum(header + payload)
-        packet = struct.pack("!BBHHH", echo_req, 0, csum, 0, seq) + payload
+        packet = struct.pack("!BBHHH", echo_req, 0, csum, ident, seq) + payload
         loop = asyncio.get_running_loop()
         start = time.monotonic()
         await loop.sock_sendto(sock, packet, (ip, 0))
@@ -3703,8 +3783,9 @@ _PING_TIME_RE = re.compile(r"time[=<]([\d.]+) ?ms")
 
 async def _ping_binary_series(ip: str, count: int) -> tuple[list[float], str | None]:
     """The ping binary as last resort. Raises FileNotFoundError if there is none."""
+    wait = int(PING_TIMEOUT * 1000 if sys.platform == "darwin" else PING_TIMEOUT)  # -W: ms on macOS, else s
     proc = await asyncio.create_subprocess_exec(
-        "ping", "-n", "-c", str(count), "-i", str(PING_SPACING), "-W", str(int(PING_TIMEOUT)), ip,
+        "ping", "-n", "-c", str(count), "-i", str(PING_SPACING), "-W", str(wait), ip,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=count * PING_SPACING + PING_TIMEOUT + 5)
@@ -5084,6 +5165,10 @@ async def _run_single_check(resource, session, keyword_error_limit):
                 async with aiohttp.ClientSession(connector=_make_safe_connector(family=conn_family), headers=headers, timeout=req_timeout) as local_session:
                     return await _check_http(local_session, is_local=True)
         elif rtype == "tcp":
+            await ensure_tcp_selftest()
+            if not tcp_is_reliable():
+                return None, TCP_UNRELIABLE_MSG, None  # abstain: a connect proves nothing here
+            start_time = time.time()  # the first self-test pass is not part of the latency
             parts = url.rsplit(":", 1)
             host, port = parts[0].strip("[]"), int(parts[1])
             writer = await asyncio.wait_for(_open_pinned_connection(host, port, family), timeout=timeout)
@@ -6023,7 +6108,8 @@ async def check_group_task(group, semaphore, session=None):
         _count_check(is_up, latency_ms, rep["url"])
         is_up = for_peers(is_up, error_msg)
         if is_up is None:  # this node cannot check it (no IPv6, private address here)
-            if error_msg in (BLOCKED_TARGET_MSG, RATE_LIMITED_MSG, PING_UNRELIABLE_MSG, PING_UNAVAILABLE_MSG, YGG_UNAVAILABLE_MSG) \
+            if error_msg in (BLOCKED_TARGET_MSG, RATE_LIMITED_MSG, PING_UNRELIABLE_MSG, PING_UNAVAILABLE_MSG, TCP_UNRELIABLE_MSG,
+                             YGG_UNAVAILABLE_MSG) \
                     and not (error_msg == YGG_UNAVAILABLE_MSG and rep.get("last_status") == "skip"):
                 # Not the last result: an earlier "down" would keep going to the peer in telemetry
                 # (a Yggdrasil target already stored as skip is not written again every minute)
@@ -8333,9 +8419,10 @@ async def _run_web_server():
     await runner.setup()
     
     port = int(os.getenv("PORT", "8080"))
-    site = web.TCPSite(runner, '0.0.0.0', port)
+    host = os.getenv("WEB_HOST", "").strip() or "0.0.0.0"
+    site = web.TCPSite(runner, host, port)
     
-    logger.info(f"Starting status page server on 0.0.0.0:{port}...")
+    logger.info(f"Starting status page server on {host}:{port}...")
     await site.start()
     logger.info("Status page server is running.")
     
@@ -10944,12 +11031,14 @@ def ping_command(bot, accid, event):
             local_node = database.get_local_node_name()
             status_icon = "🟢" if is_up else ("⚪" if is_up is None else "🔴")
             if is_up is None:
-                # Not checked here (no IPv6): the verdict comes from the peers, if any could check
+                # Not checked here: the verdict comes from the peers, if any could check
                 peer_states = {pr.get("status") for pr in peer_responses}
                 if "up" in peer_states:
                     headline, final_reaction = "🟢 **Target is UP** (from other regions)", "☑️"
                 elif "down" in peer_states:
                     headline, final_reaction = "🔴 **Target is DOWN** (from other regions)", "❌"
+                elif details in (TCP_UNRELIABLE_MSG, PING_UNRELIABLE_MSG, PING_UNAVAILABLE_MSG):
+                    headline = f"⚪ **Not checked**: {details}"
                 else:
                     headline = ("⚪ **Not checked**: Yggdrasil is not set up on this node" if details == YGG_UNAVAILABLE_MSG
                                 else "⚪ **Not checked**: no IPv6 connectivity here")

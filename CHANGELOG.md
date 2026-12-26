@@ -9,8 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Nodes on 3.3.9 and this release work together in both directions; the wire format and the database schema are unchanged, and no `.env` change is needed.
 
+### Added
+- **TCP self-test.** On some hosts (a container VM with a userspace network stack) an outgoing connect succeeds at once to any address, so plain TCP port checks reported dead targets as UP. The node now connects to one address of each documentation range (192.0.2.1, 198.51.100.1, 203.0.113.1, port 443); when two or more accept, it does not judge `host:port` targets: ⚪ in `/ping`, `skip` in votes, batch answers and peer telemetry (also for this node's own TCP monitors), one WARNING per change. It recovers by itself when none accepts. A refused or timed out connect is the normal case, so a firewall does not trigger it. HTTP(S), SMTP, IMAPS and certificate checks need a reply from the server and keep running; ping has its own self-test.
+- While a node abstains, its own TCP monitors keep their last state there and it starts no peer vote for them, as with ping monitors on a node without ICMP.
+- `TCP_RELIABLE=0` forces the abstain, `TCP_RELIABLE=1` checks TCP ports without the self-test.
+- `WEB_HOST`: the address the status page server listens on (default `0.0.0.0`, as before), for a native install that should listen on `127.0.0.1` only.
+
 ### Fixed
 - `/add` and `/sync` no longer accept `https://example.org` and `https://example.org/` in one chat as two monitors: an HTTP(S) URL with an empty path and the same URL with `/` count as one target (same scheme, host, port and query). A trailing slash after a path (`/a` and `/a/`), `http` and `https`, and other target types stay as before. `/remove`, `/keyword`, `/pause` and `/resume` find a monitor by either form, also when the URL has a query. Stored URLs are not changed, and existing duplicates are not deleted: `/remove <id>` removes the extra one.
+- **Ping on macOS without Docker:** echoes carried identifier 0, with which concurrent checks can lose replies. The identifier is now random and never 0 (Linux replaces it anyway).
+- **Ping through the `ping` binary on macOS:** its `-W` takes milliseconds, so the fallback waited 2 ms for each reply instead of 2 s.
+- `/ping` of a target this node does not check for another reason than IPv6 or Yggdrasil (ping or TCP not reliable, no way to ping) no longer says "no IPv6 connectivity here".
+
+### Load
+What runs: no new timer. The TCP self-test is one pass of 3 connects for the whole node, started by a TCP port check at most once per 12 minutes, whatever the number of targets; the first pass is awaited (up to 3 s on a healthy host), later ones run in the background. No database, configuration or RPC call per target is added. While the node abstains, TCP targets are not connected to at all. `tests/test_release_3310.py` runs 1,000 TCP targets twice and asserts 3 self-test connects in total.
 
 ## [3.3.9] - 2026-12-25
 

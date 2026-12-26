@@ -21,7 +21,10 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
-def run(mode, monitors, nodes, updates):
+def run(mode, monitors, nodes, updates, version="6", fixture=None, payloads=None):
+    """fixture, if given, replaces the plain all-up monitors: monitor(i) -> (url, name, votes, status),
+    journal(database, rids, now) adds journal data once and tick(database, rids, i, now) makes further changes before
+    update i. payloads, a list, collects the sent updates."""
     import bot
     import database
     from outbox import Outbox
@@ -46,17 +49,24 @@ def run(mode, monitors, nodes, updates):
             database.set_chat_report_app(1, "on")
             rids = []
             for i in range(monitors):
-                rid = database.add_resource(1, f"https://example{i}.org/health", f"Example monitor {i}", "http")
-                votes = json.dumps([{"node": f"node{n}", "status": "up", "latency_ms": 20 + (rid + n) % 50,
-                                     "error": None} for n in range(nodes)])
+                if fixture:
+                    url, name, vote_list, status = fixture.monitor(i)
+                else:
+                    url, name, status = f"https://example{i}.org/health", f"Example monitor {i}", "up"
+                rid = database.add_resource(1, url, name, "http")
+                if not fixture:
+                    vote_list = [{"node": f"node{n}", "status": "up", "latency_ms": 20 + (rid + n) % 50,
+                                  "error": None} for n in range(nodes)]
                 with database._writer_transaction() as conn:
-                    conn.execute("UPDATE resources SET status='up', last_changed=?, last_votes=? WHERE id=?",
-                                 (900_000 + i, votes, rid))
+                    conn.execute("UPDATE resources SET status=?, last_changed=?, last_votes=? WHERE id=?",
+                                 (status, 900_000 + i, json.dumps(vote_list), rid))
                 rids.append(rid)
+            if fixture:
+                fixture.journal(database, rids, clock["now"])
             database.set_config("status_app_delta", mode)
             database.set_chat_webxdc(1, 321)
             database.set_chat_status_line(1, 322, bot._status_line_hash(bot.status_line_text(bot.build_status_state(1))))
-            database.set_config("webxdc_app_version:1", "6")
+            database.set_config("webxdc_app_version:1", version)
             database.set_config("webxdc_posted_at:1", str(clock["now"]))
             rng = random.Random(7)
             sizes, cpu = [], []
@@ -68,6 +78,8 @@ def run(mode, monitors, nodes, updates):
                         with database._writer_transaction() as conn:
                             conn.execute("UPDATE resources SET status=?, last_changed=? WHERE id=?",
                                          ("down" if status == "up" else "up", clock["now"], rid))
+                    if fixture:
+                        fixture.tick(database, rids, i, clock["now"])
                 before = rpc.send_webxdc_status_update.call_count
                 t0 = time.process_time()
                 bot._deliver_status_app(1, client, 1, known_msg_id=321)
@@ -76,6 +88,8 @@ def run(mode, monitors, nodes, updates):
                 calls = rpc.send_webxdc_status_update.call_args_list
                 if len(calls) > before:
                     sizes.append(len(calls[-1][0][2].encode()))
+                    if payloads is not None:
+                        payloads.append(json.loads(calls[-1][0][2])["payload"])
             return sizes, cpu
         finally:
             for p in reversed(patches):

@@ -473,12 +473,11 @@ class TestPeerKeyBinding(DbCase):
 class TestStatusAppClock(unittest.TestCase):
     def run_app(self, payloads):
         html = (ROOT / "webxdc/index.html").read_text()
-        newer = "const newer = state =>" + html.split("const newer = state =>")[1].split("\n")[0]
         code = html.split("// DELTA-BEGIN")[1].split("// DELTA-END")[0]
         harness = ("const order = {down: 0, partial: 1, up: 2, paused: 3};\n"
                    "let currentState; const rendered = [];\n"
                    "function render(s) { currentState = s; rendered.push(s.chat); }\n"
-                   "Date.now = () => 1000000 * 1000;\n" + newer + "\n" + code + "\n"
+                   "Date.now = () => 1000000 * 1000;\n" + code + "\n"
                    f"for (const p of {json.dumps(payloads)}) acceptPayload(p);\n"
                    "console.log(JSON.stringify(rendered));\n")
         result = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=True)

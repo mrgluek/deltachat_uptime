@@ -88,7 +88,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.10"
+VERSION = "3.3.11"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -200,6 +200,7 @@ def _missing_keyword_error(keyword: str, body: bytes | None, max_length: int) ->
 STATUS_REFRESH_SECONDS = 1800
 WEBXDC_APP_VERSION = 5  # Bump only for layout changes requiring a new app instance (minimum accepted version).
 WEBXDC_DELTA_APP_VERSION = 6  # App that understands delta updates; instances at 5 keep full snapshots.
+WEBXDC_COMPACT_APP_VERSION = 7  # App that understands compact node votes; instances at 5 and 6 keep the long form.
 STATUS_DELTA_EVERY = 20       # every 20th update of an instance is a full snapshot
 STATUS_DELTA_MAX_RATIO = 0.6  # a delta larger than this share of the snapshot is not worth sending
 STATUS_APP_DELTA_MODES = ("on", "off")
@@ -8597,13 +8598,18 @@ def _build_xdc(source_dir, name, lock, *, deterministic=False) -> str:
         return str(target)
 
 
+def _status_app_newest_version() -> int:
+    """The version a new instance is posted as."""
+    return max(WEBXDC_APP_VERSION, WEBXDC_DELTA_APP_VERSION, WEBXDC_COMPACT_APP_VERSION)
+
+
 def _status_app_version_ok(version) -> bool:
-    """Instance versions the bot keeps using: the minimum (5) up to the delta app (6)."""
+    """Instance versions the bot keeps using: the minimum (5) up to the compact vote app (7)."""
     try:
         number = int(version)
     except (TypeError, ValueError):
         return False
-    return WEBXDC_APP_VERSION <= number <= max(WEBXDC_APP_VERSION, WEBXDC_DELTA_APP_VERSION)
+    return WEBXDC_APP_VERSION <= number <= _status_app_newest_version()
 
 
 def _status_app_has_delta(version) -> bool:
@@ -8611,6 +8617,50 @@ def _status_app_has_delta(version) -> bool:
         return int(version) >= WEBXDC_DELTA_APP_VERSION
     except (TypeError, ValueError):
         return False
+
+
+def _status_app_has_compact(version) -> bool:
+    try:
+        return int(version) >= WEBXDC_COMPACT_APP_VERSION
+    except (TypeError, ValueError):
+        return False
+
+
+# One character per vote status in the compact form; webxdc/index.html holds the reverse table.
+_STATUS_VOTE_CHARS = {"up": "u", "down": "d", "degraded": "g", "unknown": "?", "unstable": "x"}
+
+
+def _status_compact_monitors(monitors: list) -> tuple[list, list]:
+    """The version 7 wire form of the node votes: (node_names, monitors). The names are sent once per update, in
+    the order they first appear; each monitor carries "ns" (one status character per name, "." for no vote),
+    "nl" (latencies by the same index) and "ne" (error texts by index, only votes that have one). A monitor
+    whose votes do not fit that form keeps its "nodes" list. Pure: the state is not changed."""
+    index = {}
+    wire = []
+    for monitor in monitors:
+        row = {key: value for key, value in monitor.items() if key != "nodes"}
+        chars, latency, errors = {}, {}, {}
+        for vote in monitor.get("nodes") or ():
+            name, status = vote.get("node"), vote.get("status")
+            char = _STATUS_VOTE_CHARS.get(status) if isinstance(status, str) else None
+            position = index.setdefault(name, len(index)) if isinstance(name, str) else None
+            if char is None or position is None or position in chars:
+                row["nodes"] = monitor["nodes"]
+                break
+            chars[position] = char
+            if vote.get("latency_ms") is not None:
+                latency[position] = vote["latency_ms"]
+            if vote.get("error"):
+                errors[str(position)] = vote["error"]
+        else:
+            if chars:
+                row["ns"] = "".join(chars.get(i, ".") for i in range(max(chars) + 1))
+                if latency:
+                    row["nl"] = [latency.get(i) for i in range(max(latency) + 1)]
+                if errors:
+                    row["ne"] = errors
+        wire.append(row)
+    return list(index), wire
 
 
 def get_status_app_delta_mode() -> str:
@@ -8638,9 +8688,25 @@ def _monitor_sig(monitor: dict) -> str:
     return hashlib.sha1(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:8]
 
 
-def _status_sent_record(state: dict) -> dict:
-    """What a delta needs to know about the last update sent to an instance (about 4 KB for 84 monitors)."""
-    return {"g": state["generated_at"], "m": {str(m["id"]): _monitor_sig(m) for m in state["monitors"]}}
+# Sections a version 7 delta leaves out when they are as in the previous update, each with the fields that travel
+# with it; webxdc/index.html keeps the held ones (SECTIONS there).
+_STATUS_SECTIONS = (("events", "event_serial", "events_omitted"), ("incidents", "incidents_omitted"),
+                    ("partial_outages", "partial_outages_omitted"))
+
+
+def _status_section_sigs(state: dict) -> dict:
+    return {keys[0]: hashlib.sha1(json.dumps([state.get(key) for key in keys], ensure_ascii=False,
+                                             separators=(",", ":")).encode()).hexdigest()[:8]
+            for keys in _STATUS_SECTIONS}
+
+
+def _status_sent_record(state: dict, compact: bool = False) -> dict:
+    """What a delta needs to know about the last update sent to an instance (about 4 KB for 84 monitors).
+    compact: also the section hashes of a version 7 instance; taken from the state as trimmed for that update."""
+    record = {"g": state["generated_at"], "m": {str(m["id"]): _monitor_sig(m) for m in state["monitors"]}}
+    if compact:
+        record["s"] = _status_section_sigs(state)
+    return record
 
 
 def _load_status_sent(raw):
@@ -8654,7 +8720,8 @@ def _load_status_sent(raw):
     return None
 
 
-def _status_delta_json(state: dict, prev: dict, record: dict, limit: int, info_line, snapshot_size: int):
+def _status_delta_json(state: dict, prev: dict, record: dict, limit: int, info_line, snapshot_size: int,
+                       compact: bool = False):
     """Encoded delta update against the record of the last sent update, or None when a snapshot is better."""
     if state["generated_at"] <= prev["g"]:
         return None
@@ -8663,9 +8730,19 @@ def _status_delta_json(state: dict, prev: dict, record: dict, limit: int, info_l
     rm = [int(i) for i in old if i not in new]
     payload = {"v": WEBXDC_DELTA_APP_VERSION, "delta": 1, "base": prev["g"], "generated_at": state["generated_at"],
                "chg": chg, "rm": rm}
+    unchanged = set()
+    if compact and isinstance(prev.get("s"), dict):  # a record without hashes (first delta) sends every section
+        for keys in _STATUS_SECTIONS:
+            if prev["s"].get(keys[0]) == record["s"][keys[0]]:
+                unchanged.update(keys)
     for key, value in state.items():
+        if key in unchanged:
+            continue
         if key in ("chat", "counts", "events", "event_serial", "incidents", "partial_outages") or key.endswith("_omitted"):
             payload[key] = value
+    if compact:  # the names of this delta's own monitors: the app expands them on receipt, whatever the base used
+        payload["v"] = WEBXDC_COMPACT_APP_VERSION
+        payload["node_names"], payload["chg"] = _status_compact_monitors(chg)
     update = {"payload": payload, "summary": status_app_summary(state)}
     if info_line:
         update["info"] = info_line
@@ -8887,14 +8964,33 @@ def status_line_due(saved, line_digest, edits, now, big, base_interval):
     return False, max(edits) + gap
 
 
-def _status_update_json(state: dict, limit: int, info_line=None) -> str:
-    """Keep flags for every monitor if node detail would exceed the wire budget."""
+def _status_update_json(state: dict, limit: int, info_line=None, compact: bool = False) -> str:
+    """Encodes a snapshot; what does not fit the wire budget is trimmed from the state, keeping the status of
+    every monitor. compact: the version 7 node form (see _status_compact_monitors), in which names and URLs are
+    shortened before the node votes are given up."""
+    wire = None  # compact node form, built again only when the monitors change
+
     def encode():
-        summary = status_app_summary(state)
-        update = {"payload": state, "summary": summary}
+        nonlocal wire
+        payload = state
+        if compact:
+            wire = wire or _status_compact_monitors(state["monitors"])
+            payload = {**state, "v": WEBXDC_COMPACT_APP_VERSION, "node_names": wire[0], "monitors": wire[1]}
+        update = {"payload": payload, "summary": status_app_summary(state)}
         if info_line:
             update["info"] = info_line
         return json.dumps(update, ensure_ascii=False, separators=(",", ":"))
+
+    def drop_node_flags():
+        state["node_flags_omitted"] = True
+        for monitor in state["monitors"]:
+            monitor["nodes"] = []
+
+    def shorten_monitors():
+        for monitor in state["monitors"]:
+            monitor["name"] = monitor["name"][:80]
+            monitor["url"] = ""
+
     encoded = encode()
     if len(encoded.encode()) > limit and state.get("partial_outages"):
         state["partial_outages"] = []
@@ -8911,17 +9007,13 @@ def _status_update_json(state: dict, limit: int, info_line=None) -> str:
             for node in monitor["nodes"]:
                 node["latency_ms"] = None
                 node["error"] = None
+        wire = None
         encoded = encode()
-    if len(encoded.encode()) > limit:
-        state["node_flags_omitted"] = True
-        for monitor in state["monitors"]:
-            monitor["nodes"] = []
-        encoded = encode()
-    if len(encoded.encode()) > limit:
-        for monitor in state["monitors"]:
-            monitor["name"] = monitor["name"][:80]
-            monitor["url"] = ""
-        encoded = encode()
+    for trim in (shorten_monitors, drop_node_flags) if compact else (drop_node_flags, shorten_monitors):
+        if len(encoded.encode()) > limit:
+            trim()
+            wire = None
+            encoded = encode()
     if len(encoded.encode()) > limit:
         raise ValueError("status flags exceed webxdc update size limit")
     return encoded
@@ -9066,7 +9158,7 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
             _forget_realtime_targets()
             database.set_config(f"webxdc_posted_at:{chat_id}", str(now))
             database.set_config(f"webxdc_update_count:{chat_id}", "0")
-            database.set_config(f"webxdc_app_version:{chat_id}", str(max(WEBXDC_APP_VERSION, WEBXDC_DELTA_APP_VERSION)))
+            database.set_config(f"webxdc_app_version:{chat_id}", str(_status_app_newest_version()))
             database.set_chat_status_line(chat_id, None, None)
             if exists and msg_id != old_instance and get_app_retire_mode() != "off":
                 # Record the replaced instance; the 10-minute pass deletes it for all members later.
@@ -9117,10 +9209,11 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         last_info = int(database.get_config(f"webxdc_last_info_event_id:{chat_id}") or 0)
         info_events = database.get_recent_chat_events(chat_id, after_id=last_info)
         delta_app = _status_app_has_delta(version)
+        compact = _status_app_has_compact(version)
         info_line = status_app_info(info_events)
         if delta_app:
             state["snap"] = 1  # marks a full snapshot for the delta-aware app; hashes were taken before
-        update = _status_update_json(state, limit, info_line)
+        update = _status_update_json(state, limit, info_line, compact)
         line_changed = saved["status_line_hash"] != _status_line_hash(status_line_text(state))
         if saved["webxdc_state_hash"] == digest and not first_state and not refresh_due:
             if line_changed and line_gap_passed:  # a line that was not edited with its update: one line-only attempt
@@ -9147,17 +9240,22 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         database.set_config(f"webxdc_attempt_revision:{chat_id}", revision)
         database.set_config(f"webxdc_urgent_seen:{chat_id}", urgent_revision)
         count = int(database.get_config(f"webxdc_update_count:{chat_id}") or 0)
-        sent_record = _status_sent_record(state) if delta_app else None
+        sent_record = _status_sent_record(state, compact) if delta_app else None
         if delta_app and not first_state and not refresh_due and count % STATUS_DELTA_EVERY != 0:
             # One batched read for the previous-state record and the switch; no per-monitor work.
             sent_key, mode_key = f"webxdc_sent:{chat_id}", "status_app_delta"
             cfg = database.get_configs((sent_key, mode_key))
             prev = _load_status_sent(cfg.get(sent_key))
             if prev is not None and (cfg.get(mode_key) or "on").strip().lower() != "off":
-                delta = _status_delta_json(state, prev, sent_record, limit, info_line, len(update.encode()))
+                delta = _status_delta_json(state, prev, sent_record, limit, info_line, len(update.encode()), compact)
                 if delta is not None:
                     update = delta
-        bot.rpc.send_webxdc_status_update(accid, msg_id, update, status_app_summary(state))
+        try:
+            bot.rpc.send_webxdc_status_update(accid, msg_id, update, status_app_summary(state))
+        except Exception:
+            if compact:  # it may have gone out anyway: forget the record, so the next update is a full snapshot
+                database.set_config(f"webxdc_sent:{chat_id}", "")
+            raise
         record_sent_mail("status_app")
         stat_event("mail_out")
         database.set_chat_webxdc(chat_id, msg_id, digest, now)
@@ -9469,9 +9567,9 @@ def _decode_realtime(data):
     return msg if isinstance(msg, dict) and isinstance(msg.get("t"), str) else None
 
 
-def _encode_realtime_state(state: dict) -> bytes:
-    # Same trimming as the mail update, so an oversized state degrades the same way.
-    update = _status_update_json(state, REALTIME_MAX_BYTES - 32)
+def _encode_realtime_state(state: dict, compact: bool = False) -> bytes:
+    # Same form and trimming as the mail update, so an oversized state degrades the same way.
+    update = _status_update_json(state, REALTIME_MAX_BYTES - 32, compact=compact)
     return ('{"t":"state","v":%d,"u":%s}' % (REALTIME_PROTOCOL, update)).encode()
 
 
@@ -9485,7 +9583,7 @@ def _send_realtime_state(bot, accid, msg_id, force=False) -> bool:
     digest = status_full_state_hash(state)
     if not force and digest == entry["last_hash"]:
         return False
-    blob = _encode_realtime_state(state)
+    blob = _encode_realtime_state(state, entry.get("compact", False))
     try:
         bot.rpc.send_webxdc_realtime_data(accid, msg_id, list(blob))
     except Exception as exc:
@@ -9499,10 +9597,19 @@ def _send_realtime_state(bot, accid, msg_id, force=False) -> bool:
 def _realtime_join(bot, accid, msg_id, chat_id) -> None:
     now = time.time()
     with _realtime_lock:
-        entry = _realtime_channels.get(msg_id)
-        if entry:
+        if msg_id in _realtime_channels:
             return
-        _realtime_channels[msg_id] = {"chat_id": chat_id, "joined_at": now, "last_seen": now, "last_hash": None, "received": False}
+    # The version of an instance never changes: read once per joined channel, outside the lock. The version config
+    # is the chat's, so it is read first and counts only if msg_id is still the chat's instance after it: a replaced
+    # instance never gets the new form. A new one may still read the previous version, whose long form it also
+    # understands.
+    compact = (_status_app_has_compact(database.get_config(f"webxdc_app_version:{chat_id}"))
+               and database.get_chat_webxdc(chat_id)["webxdc_msg_id"] == msg_id)
+    with _realtime_lock:
+        if msg_id in _realtime_channels:
+            return
+        _realtime_channels[msg_id] = {"chat_id": chat_id, "joined_at": now, "last_seen": now, "last_hash": None,
+                                      "received": False, "compact": compact}
     try:
         # Joins the gossip topic; the core also mails a small hidden advertisement to the chat.
         bot.rpc.send_webxdc_realtime_advertisement(accid, msg_id)

@@ -4915,21 +4915,18 @@ TLS_CLOSE_TIMEOUT = 1.0
 async def tls_sni_handshake(url: str, family: int | None = None) -> dict:
     """The check of a tls:// target: TCP to its IP address, TLS handshake with its server name (SNI), certificate
     verified (trusted CA and name), then close. No name is resolved and no application data is sent.
-    Returns the certificate (ssl.getpeercert()). Raises ssl.SSLError / OSError; callers wrap it in wait_for."""
+    Returns the certificate (ssl.getpeercert()). Raises ssl.SSLError / OSError; callers wrap it in wait_for.
+
+    It returns as soon as the handshake is complete: the close is not waited for, so it is not part of the
+    latency and a server that never answers it cannot turn a success into a timeout."""
     name, ip, port = _tls_target_parts(url)
     writer = await _open_pinned_connection(ip, port, family, ssl=blockcheck.tls_context(), server_hostname=name)
     try:
         ssl_obj = writer.get_extra_info("ssl_object")
         return (ssl_obj.getpeercert() if ssl_obj else None) or {}
     finally:
-        writer.close()
-        try:
-            await asyncio.wait_for(writer.wait_closed(), TLS_CLOSE_TIMEOUT)
-        except Exception:
-            writer.transport.abort()  # a server that never answers the close does not fail or delay the check
-        except asyncio.CancelledError:
-            writer.transport.abort()
-            raise
+        writer.close()  # sends the TLS goodbye; a connection still open later is dropped
+        asyncio.get_running_loop().call_later(TLS_CLOSE_TIMEOUT, writer.transport.abort)
 
 
 def _tls_error_text(e: Exception) -> str:
@@ -7629,17 +7626,19 @@ def get_dashboard_html(chat_name, resources, overall_uptime, incidents=None, upt
         inc_items = ""
         for inc in incidents:
             inc_id = inc["id"]
+            # Fetch affected services for this incident
+            events = _public_rows(database.get_incident_downtime_events(inc_id))
+            if not events:
+                continue  # an incident of local-only targets, or what is left after they were removed
+            # The incident's own state and times also follow monitors this page does not show
             inc_status = inc["status"]
-            started_at = inc["started_at"]
+            started_at = min((ev["went_down_at"] for ev in events if ev.get("went_down_at")),
+                             default=inc["started_at"])
             resolved_at = inc["resolved_at"]
+            if all(ev.get("went_up_at") for ev in events):
+                inc_status, resolved_at = "resolved", max(ev["went_up_at"] for ev in events)
             start_str = datetime.datetime.fromtimestamp(started_at, tz=datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
             
-            # Fetch affected services for this incident
-            events = database.get_incident_downtime_events(inc_id)
-            public_events = _public_rows(events)
-            if events and not public_events:
-                continue  # an incident of local-only targets only
-            events = public_events
             affected_services_html = ""
             if events:
                 service_items = []
@@ -8123,7 +8122,7 @@ async def handle_status_page(request):
                 pass
 
         resources = _public_rows(await run_db(database.get_resources, chat_id))
-        incidents = await run_db(database.get_recent_incidents, chat_id, 5)
+        incidents = await run_db(database.get_recent_incidents, chat_id, 5, public_only=True)
 
         # Calculate average uptime using single batch query
         overall_uptime = 100.0
@@ -8134,7 +8133,7 @@ async def handle_status_page(request):
             uptimes = [uptimes_map.get(rid, 100.0) for rid in r_ids]
             overall_uptime = sum(uptimes) / len(uptimes)
 
-        partial_outages = await run_db(database.get_chat_partial_outages, chat_id, 10)
+        partial_outages = await run_db(database.get_chat_partial_outages, chat_id, 10, public_only=True)
         html_content = await run_db(get_dashboard_html, chat_name, resources, overall_uptime, incidents,
                                     uptimes_map=uptimes_map, partial_outages=partial_outages)
         with _dashboard_cache_lock:

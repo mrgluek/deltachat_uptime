@@ -3,6 +3,7 @@ their one rule: the address, the server name and the monitor name of such a targ
 towards peers, sources, other bots, third parties, the public status page or the logs."""
 import asyncio
 import contextlib
+import datetime
 import ipaddress
 import json
 import logging
@@ -13,6 +14,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -256,6 +258,42 @@ class TestHandshake(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "HTTP_REQUEST_TIMEOUT", 0.2):
             self.assertEqual((await self.check(server.sockets[0].getsockname()[1]))[:2], (False, "Timeout"))
 
+    async def test_a_server_that_never_answers_the_close_is_up_at_once(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.cert, self.key)
+        listener = socket.create_server(("127.0.0.1", 0))
+        release = threading.Event()
+
+        def handshake_then_silence():
+            conn, _ = listener.accept()
+            with ctx.wrap_socket(conn, server_side=True):
+                release.wait(10)          # never reads, so never answers the close
+
+        thread = threading.Thread(target=handshake_then_silence, daemon=True)
+        thread.start()
+        self.addCleanup(listener.close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(release.set)
+        # A check that waited for the close would outlast its own deadline
+        with patch.object(bot, "HTTP_REQUEST_TIMEOUT", 2.0), patch.object(bot, "TLS_CLOSE_TIMEOUT", 5.0):
+            is_up, details, latency = await self.check(listener.getsockname()[1])
+        self.assertTrue(is_up, details)
+        self.assertLess(latency, 1000)
+
+    async def test_an_unanswered_close_is_dropped_later(self):
+        writer = MagicMock()
+        writer.wait_closed = AsyncMock(side_effect=lambda: asyncio.sleep(30))
+        writer.get_extra_info.return_value.getpeercert.return_value = {"notAfter": "Jan  1 00:00:00 2030 GMT"}
+        with patch.object(bot, "_open_pinned_connection", AsyncMock(return_value=writer)), \
+             patch.object(bot, "HTTP_REQUEST_TIMEOUT", 0.2), patch.object(bot, "TLS_CLOSE_TIMEOUT", 0.05):
+            is_up, details, latency = await self.check(443)
+            self.assertTrue(is_up, details)
+            self.assertLess(latency, 100)
+            writer.close.assert_called_once()
+            writer.transport.abort.assert_not_called()
+            await asyncio.sleep(0.1)
+        writer.transport.abort.assert_called_once()
+
     async def test_certificate_expiry(self):
         port = await self.serve()
         expires, error = await bot.check_ssl_expiry(f"tls://example.org@127.0.0.1:{port}")
@@ -450,6 +488,126 @@ class TestNothingLeaves(_Db):
         self.assertNoLeak(bot.get_dashboard_html("chat", database.get_resources(CHAT), 100.0,
                                                  database.get_recent_incidents(CHAT, 5),
                                                  partial_outages=database.get_chat_partial_outages(CHAT, 10)))
+
+    async def public_page(self):
+        request = MagicMock()
+        request.match_info = {"token": database.get_or_create_chat_token(CHAT)}
+        with patch.object(bot, "check_rate_limit", return_value=True), \
+             patch.object(bot, "_dashboard_cache", type(bot._dashboard_cache)()), \
+             patch.object(bot, "dc_bot_instance", None):
+            page = (await bot.handle_status_page(request)).text
+        self.assertNoLeak(page)
+        return page
+
+    def card(self, page, incident_id):
+        """The text of one incident's card."""
+        self.assertIn(f"Incident #{incident_id} ", page)
+        return page.split(f"Incident #{incident_id} ")[1].split('class="monitor-card"')[0]
+
+    def events_of(self, rid):
+        with database._writer_transaction() as conn:
+            return conn.execute("SELECT COUNT(*) FROM downtime_events WHERE resource_id = ?", (rid,)).fetchone()[0]
+
+    async def test_no_removal_path_brings_an_incident_back(self):
+        by_id, by_url = self.ids
+        by_reply = database.add_resource(CHAT, f"tls://{SNI}@192.0.2.78:443", NAME + " 3", "tls", 900)
+        stale = database.add_resource(CHAT, f"tls://{SNI}@192.0.2.79:443", NAME + " 4", "tls", 900)
+        removed = (by_id, by_url, by_reply, stale)
+        for rid in removed:
+            self.set_down(rid)
+        incident = database.get_recent_incidents(CHAT, 1)[0]["id"]
+        self.assertNotIn(f"Incident #{incident} ", await self.public_page())
+
+        event = MagicMock()
+        event.msg.chat_id = CHAT
+        event.msg.quote = None
+        with patch.object(bot, "_is_dc_admin", return_value=True), patch.object(bot, "_dc_send_msg_with_stats"), \
+             patch.object(bot, "trigger_chat_incident_sync"):
+            for payload in (str(by_id), URL6):
+                event.payload = payload
+                bot.remove_command(self.rpc_bot, 1, event)
+            event.payload = ""
+            event.msg.quote = {"text": f"Target: tls://{SNI}@192.0.2.78:443"}
+            bot.remove_command(self.rpc_bot, 1, event)
+        with database._writer_transaction() as conn:
+            conn.execute("UPDATE resources SET created_at = 1, stale_warning_level = 14, stale_warning_at = 1 "
+                         "WHERE id = ?", (stale,))
+        with patch.object(bot, "_is_stale_for", return_value=True), patch.object(bot, "_send_stale_message", AsyncMock()), \
+             patch.object(bot, "sync_chat_incident_state", AsyncMock()):
+            await bot.check_stale_downtime_notifications({"id": stale}, int(time.time()))
+
+        for rid in removed:
+            self.assertIsNone(database.get_resource_by_id(rid))
+            self.assertEqual(self.events_of(rid), 0)
+        page = await self.public_page()
+        self.assertNotIn(f"Incident #{incident} ", page)
+        self.assertNotIn("Resource #", page)
+        self.assertEqual(database.get_recent_incidents(CHAT, 5, public_only=True), [])
+        await bot.sync_chat_incident_state(CHAT)          # the chat's incident still ends
+        self.assertEqual(database.get_incident_by_id(CHAT, incident)["status"], "resolved")
+
+    def test_removing_a_public_monitor_or_the_chat_is_as_before(self):
+        self.set_down(self.public)
+        self.set_down(self.ids[0])
+        self.assertTrue(database.delete_resource(CHAT, self.public))
+        self.assertEqual(self.events_of(self.public), 1)          # public history stays
+        self.assertFalse(database.delete_resource(CHAT + 1, self.ids[0]))
+        self.assertEqual(self.events_of(self.ids[0]), 1)          # nothing removed, nothing deleted
+        database.delete_chat_data(CHAT)
+        self.assertEqual(self.events_of(self.ids[0]), 0)
+
+    async def test_a_shared_incident_follows_its_public_monitor(self):
+        self.set_down(self.ids[0])
+        self.set_down(self.public)
+        incident = database.get_recent_incidents(CHAT, 1)[0]["id"]
+        hour = int(time.time()) - 7200
+        with database._writer_transaction() as conn:          # the tls:// one failed first and is still down
+            conn.execute("UPDATE incidents SET started_at = ?", (hour,))
+            conn.execute("UPDATE downtime_events SET went_down_at = ? WHERE resource_id = ?", (hour, self.ids[0]))
+            conn.execute("UPDATE downtime_events SET went_down_at = ? WHERE resource_id = ?", (hour + 3600, self.public))
+        stamp = lambda ts: datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        card = self.card(await self.public_page(), incident)
+        self.assertIn("Ongoing", card)
+        self.assertIn(f"Started: {stamp(hour + 3600)} UTC", card)
+        self.assertNotIn(stamp(hour), card)
+        with database._writer_transaction() as conn:
+            conn.execute("UPDATE downtime_events SET went_up_at = ? WHERE resource_id = ?", (hour + 3900, self.public))
+        self.assertEqual(database.get_incident_by_id(CHAT, incident)["status"], "ongoing")
+        for removed in (False, True):
+            if removed:
+                database.delete_resource(CHAT, self.ids[0])
+            with self.subTest(removed=removed):
+                card = self.card(await self.public_page(), incident)
+                self.assertIn("Resolved", card)
+                self.assertNotIn("Ongoing", card)
+                self.assertIn(f"{stamp(hour + 3600)} \u2192 {stamp(hour + 3900)} UTC (5m 0s)", card)
+
+    async def test_limits_count_public_rows_only(self):
+        now = int(time.time())
+        with database._writer_transaction() as conn:
+            def incident(rid):
+                inc = conn.execute("INSERT INTO incidents (dc_chat_id, status, started_at, resolved_at) "
+                                   "VALUES (?, 'resolved', ?, ?)", (CHAT, now - 100, now - 50)).lastrowid
+                conn.execute("INSERT INTO downtime_events (resource_id, went_down_at, went_up_at, incident_id) "
+                             "VALUES (?, ?, ?, ?)", (rid, now - 100, now - 50, inc))
+                return inc
+
+            public = [incident(self.public) for _ in range(5)]
+            for _ in range(7):
+                incident(self.ids[0])                     # newer than every public one
+            for i in range(10):
+                conn.execute("INSERT INTO partial_outages (resource_id, started_at, ended_at, nodes_down) "
+                             "VALUES (?, ?, ?, '[\"IT\"]')", (self.public, now - 1000 + i, now - 900))
+            for i in range(12):
+                conn.execute("INSERT INTO partial_outages (resource_id, started_at, ended_at, nodes_down) "
+                             "VALUES (?, ?, ?, '[\"IT\"]')", (self.ids[0], now - 500 + i, now - 400))
+        page = await self.public_page()
+        for inc in public:
+            self.assertIn(f"Incident #{inc} ", page)
+        self.assertEqual(page.count("unreachable from IT"), 10)
+        # The chat's own views are not filtered
+        self.assertNotIn(public[0], [i["id"] for i in database.get_recent_incidents(CHAT, 5)])
+        self.assertEqual({p["url"] for p in database.get_chat_partial_outages(CHAT, 10)}, {URL})
 
     def test_the_chats_own_status_app_shows_it(self):
         state = bot.build_status_state(CHAT, chat_name="chat")

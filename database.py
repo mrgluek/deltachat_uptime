@@ -1217,13 +1217,19 @@ def delete_chat_data(dc_chat_id: int) -> int:
 
 
 def delete_resource(dc_chat_id: int, resource_id: int) -> bool:
+    """Removes a monitor. Its downtime events stay as history, except those of a local-only one: without
+    the monitor's row nothing would say that they are not public."""
     with _writer_transaction() as conn:
         cursor = conn.cursor()
+        row = cursor.execute("SELECT url FROM resources WHERE dc_chat_id = ? AND id = ?",
+                             (dc_chat_id, resource_id)).fetchone()
         cursor.execute("DELETE FROM resources WHERE dc_chat_id = ? AND id = ?", (dc_chat_id, resource_id))
         deleted = cursor.rowcount > 0
         if deleted:
             invalidate_uptime_cache(resource_id)
             cursor.execute("DELETE FROM partial_outages WHERE resource_id = ?", (resource_id,))
+            if is_local_only_url(row[0]):
+                cursor.execute("DELETE FROM downtime_events WHERE resource_id = ?", (resource_id,))
         return deleted
 
 def get_resources(dc_chat_id: int, *, for_incident: bool = False) -> list[dict]:
@@ -1646,16 +1652,20 @@ def resolve_incident(incident_id: int, resolved_at: int = None, summary: str = "
         ''', (resolved_at, summary, incident_id))
         return cursor.rowcount == 1
 
-def get_recent_incidents(dc_chat_id: int, limit: int = 10) -> list[dict]:
+def get_recent_incidents(dc_chat_id: int, limit: int = 10, *, public_only: bool = False) -> list[dict]:
+    """The chat's newest incidents. public_only: those with a downtime event of a monitor that is not
+    local-only (or removed), chosen before the limit."""
     conn = _connect()
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT * FROM incidents 
-            WHERE dc_chat_id = ? 
+            SELECT * FROM incidents i
+            WHERE dc_chat_id = ? AND (NOT ? OR EXISTS (
+                SELECT 1 FROM downtime_events de LEFT JOIN resources r ON r.id = de.resource_id
+                WHERE de.incident_id = i.id AND (r.url IS NULL OR r.url NOT LIKE 'tls://%')))
             ORDER BY id DESC LIMIT ?
-        ''', (dc_chat_id, limit))
+        ''', (dc_chat_id, public_only, limit))
         rows = cursor.fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -3520,21 +3530,23 @@ def get_partial_outages(resource_id: int, limit: int = 20) -> list[dict]:
     finally:
         conn.close()
 
-def get_chat_partial_outages(dc_chat_id: int, limit: int = 10) -> list[dict]:
-    """Recent partial outages of a chat's monitors, newest first, with the monitor's name and URL."""
+def get_chat_partial_outages(dc_chat_id: int, limit: int = 10, *, public_only: bool = False) -> list[dict]:
+    """Recent partial outages of a chat's monitors, newest first, with the monitor's name and URL.
+    public_only: without local-only monitors, left out before the limit."""
+    public = " AND r.url NOT LIKE 'tls://%'" if public_only else ""
     conn = _connect()
     try:
         conn.row_factory = sqlite3.Row
         # Sort the index entries before fetching the rows that make the limit.
         # The old plan scanned the chat/status index forward and outage index backward.
-        rows = conn.execute('''
+        rows = conn.execute(f'''
             SELECT po.*, r.name, r.url
             FROM (
                 SELECT po.id, po.started_at, po.resource_id, r.status
                 FROM resources r INDEXED BY idx_resources_chat_status
                 CROSS JOIN partial_outages po INDEXED BY idx_partial_outages_resource_started
                     ON po.resource_id = r.id
-                WHERE r.dc_chat_id = ?
+                WHERE r.dc_chat_id = ?{public}
                 ORDER BY po.started_at DESC LIMIT ?
             ) latest
             CROSS JOIN partial_outages po ON po.id = latest.id

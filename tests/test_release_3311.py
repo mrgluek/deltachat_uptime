@@ -1,5 +1,6 @@
 """3.3.11: compact node votes in the status app (app format version 7), so big chats keep their nodes."""
 import json
+import random
 import shutil
 import subprocess
 import time
@@ -313,6 +314,214 @@ console.log(JSON.stringify(lines));
         want = self.run_app([encode(later, compact=False)[0]])
         self.assertEqual(got, want)
         self.assertEqual(got["🟢 mail4.example-chat.org"], ["New node 🟢 up · 5 ms"])
+
+
+SECTIONS = ("events", "event_serial", "incidents", "partial_outages")
+
+
+def view(state):
+    """What an app that applied an update must show: everything but the measurements that travel with snapshots."""
+    return ([(m["id"], m["name"], m["url"], m["type"], m["status"], m["since"],
+              sorted([n["node"], n["status"]] for n in m.get("nodes", []))) for m in state["monitors"]],
+            {key: state.get(key) for key in SECTIONS})
+
+
+def app_states(payloads):
+    """Feeds [payload, live] pairs to the app; returns the state it shows after each."""
+    script = (ROOT / "webxdc/index.html").read_text().split("<script>")[1].split("</script>")[0]
+    harness = '''const nodes = new Map();
+function node() { return {textContent:'', value:'', hidden:false, children:[],
+  append(...items) { this.children.push(...items); }, replaceChildren() { this.children=[]; }, addEventListener() {}}; }
+global.document = {getElementById(id) { if (!nodes.has(id)) nodes.set(id,node()); return nodes.get(id); }, createElement:node};
+global.window = {};
+'''
+    checks = '''
+const shown = [];
+for (const [p, live] of JSON.parse(require('fs').readFileSync(0, 'utf8'))) {
+  acceptPayload(p, live);
+  shown.push(currentState || null);
+}
+console.log(JSON.stringify(shown));
+'''
+    result = subprocess.run(["node", "-e", harness + script + checks], input=json.dumps(payloads),
+                            capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+
+class Sections(Deliveries):
+    """A chat whose journal, incidents and partial outages change now and then between updates."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_monitors(12)
+        self.existing()
+
+    def incident(self):
+        incident = database.create_incident(1, self.now)
+        with database._writer_transaction() as conn:
+            conn.execute("INSERT INTO downtime_events (resource_id, went_down_at, incident_id) VALUES (?, ?, ?)",
+                         (self.rids[incident % 12], self.now, incident))
+
+    def set_vote(self, rid, n, status):
+        votes = json.loads(database.get_resource_by_id(rid)["last_votes"])
+        votes[n] = vote(votes[n]["node"], status, 30 if status == "up" else None, None if status == "up" else ERROR)
+        self.set_fields(rid, last_votes=json.dumps(votes))
+
+    def step(self):
+        """Delivers one update; returns (payload, the bot's full state at that moment)."""
+        update, _ = self.deliver()
+        return update["payload"], bot.build_status_state(1)
+
+
+class TestUnchangedSections(Sections):
+    def test_a_delta_carries_only_the_sections_that_changed(self):
+        database.add_chat_event(1, "incident_start", "first", once=1)
+        self.incident()
+        database.start_partial_outage(self.rids[0], self.now, "[]")
+        first, _ = self.step()
+        self.assertTrue(all(first[key] for key in SECTIONS))
+        self.now += STEP
+        self.set_vote(self.rids[2], 3, "down")
+        delta, _ = self.step()
+        self.assertEqual(delta["delta"], 1)
+        self.assertEqual([m["id"] for m in delta["chg"]], [self.rids[2]])
+        for key in SECTIONS:
+            self.assertNotIn(key, delta)
+        for change, present in ((lambda: database.add_chat_event(1, "incident_start", "second", once=2), {"events", "event_serial"}),
+                                (self.incident, {"incidents"}),
+                                (lambda: database.start_partial_outage(self.rids[1], self.now, "[]"), {"partial_outages"})):
+            self.now += STEP
+            change()
+            delta, _ = self.step()
+            self.assertEqual(delta["delta"], 1)
+            self.assertEqual({key for key in SECTIONS if key in delta}, present)
+
+    def test_a_record_without_section_hashes_sends_every_section(self):
+        self.step()
+        record = json.loads(database.get_config("webxdc_sent:1"))
+        del record["s"]
+        database.set_config("webxdc_sent:1", json.dumps(record))
+        self.now += STEP
+        self.flip(self.rids[0])
+        delta, _ = self.step()
+        self.assertEqual(delta["delta"], 1)
+        self.assertEqual({key for key in SECTIONS if key in delta}, set(SECTIONS))
+
+    def test_version_6_deltas_keep_every_section(self):
+        self.existing(version="6")
+        self.step()
+        self.assertNotIn("s", json.loads(database.get_config("webxdc_sent:1")))
+        self.now += STEP
+        self.flip(self.rids[0])
+        delta, _ = self.step()
+        self.assertEqual(delta["delta"], 1)
+        self.assertEqual({key for key in SECTIONS if key in delta}, set(SECTIONS))
+
+    def test_a_failed_send_makes_the_next_update_a_snapshot(self):
+        self.step()
+        self.now += STEP
+        self.incident()
+        self.rpc.send_webxdc_status_update.side_effect = RuntimeError("unsure")
+        bot._deliver_status_app(1, self.client, 1, known_msg_id=321)
+        self.rpc.send_webxdc_status_update.side_effect = None
+        self.now += STEP
+        self.flip(self.rids[0])
+        payload, _ = self.step()
+        self.assertEqual(payload.get("snap"), 1)
+        self.assertNotIn("delta", payload)
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise the app JavaScript")
+class TestAppSequences(Sections):
+    def sequence(self, updates=45, seed=11):
+        """Real updates of a chat with random vote, monitor and journal changes; the truth at each of them."""
+        rng = random.Random(seed)
+        database.add_chat_event(1, "incident_start", "first", once=1)
+        sent, truth = [], {}
+        for i in range(updates):
+            if i:
+                self.now += STEP
+                self.set_vote(rng.choice(self.rids), rng.randrange(9), rng.choice(("up", "down", "degraded")))
+                self.flip(rng.choice(self.rids))
+                if rng.random() < 0.3:
+                    database.add_chat_event(1, "incident_start", f"event {i}", once=100 + i)
+                if rng.random() < 0.2:
+                    self.incident()
+                if rng.random() < 0.2:
+                    database.start_partial_outage(rng.choice(self.rids), self.now, "[]")
+            payload, state = self.step()
+            sent.append(payload)
+            truth[payload["generated_at"]] = view(state)
+        self.assertGreater(sum(bool(p.get("delta")) for p in sent), 30)
+        self.assertTrue(any(p.get("delta") and "incidents" not in p for p in sent))
+        return sent, truth
+
+    def check(self, received, truth):
+        """Whatever arrived, what the app shows is exactly the bot's state of that moment, never a mix."""
+        shown = app_states([[payload, False] for payload in received])
+        for state in shown:
+            if state is not None:
+                self.assertEqual(json.loads(json.dumps(view(state))), json.loads(json.dumps(truth[state["generated_at"]])),
+                                 state["generated_at"])
+        return shown
+
+    def test_complete_missed_and_reordered_updates(self):
+        sent, truth = self.sequence()
+        shown = self.check(sent, truth)
+        self.assertEqual([s["generated_at"] for s in shown], [p["generated_at"] for p in sent])
+        for lost in (1, 3, 25):
+            with self.subTest(lost=lost):
+                shown = self.check(sent[:lost] + sent[lost + 1:], truth)
+                self.assertEqual(shown[-1]["generated_at"], sent[-1]["generated_at"])  # healed by a snapshot
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                rng = random.Random(seed)
+                received = [p for p in sent if rng.random() > 0.1]
+                for i in range(len(received) - 1):
+                    if rng.random() < 0.25:
+                        received[i], received[i + 1] = received[i + 1], received[i]
+                self.check(received, truth)
+
+    def test_a_live_state_does_not_leave_a_stale_vote_behind(self):
+        for version, other in (("6", self.rids[5]), ("7", self.rids[7])):
+            with self.subTest(version):
+                self.existing(version=version)
+                database.set_config("webxdc_update_count:1", "0")
+                self.now += 4000
+                self.set_vote(self.rids[1], 0, "up")
+                first, _ = self.step()
+                self.now += STEP
+                self.set_vote(self.rids[1], 0, "down")
+                live = json.loads(bot._encode_realtime_state(bot.build_status_state(1), version == "7"))["u"]["payload"]
+                self.now += STEP
+                self.set_vote(self.rids[1], 0, "up")  # back before the next mail: its delta does not list the monitor
+                self.set_vote(other, 0, "down")
+                delta, state = self.step()
+                self.assertEqual([m["id"] for m in delta["chg"]], [other])
+                shown = app_states([[first, False], [live, True], [delta, False]])
+                by_id = {m["id"]: m for m in shown[-1]["monitors"]}
+                self.assertEqual(by_id[self.rids[1]]["nodes"][0]["status"], "up")
+                self.assertEqual(json.loads(json.dumps(view(shown[-1]))), json.loads(json.dumps(view(state))))
+
+    def test_a_newer_live_state_stays_over_an_older_mail_update(self):
+        first, _ = self.step()
+        self.now += STEP
+        self.flip(self.rids[0])
+        delta, _ = self.step()
+        self.now += STEP
+        live = json.loads(bot._encode_realtime_state(bot.build_status_state(1), True))["u"]["payload"]
+        shown = app_states([[first, False], [live, True], [delta, False]])
+        self.assertEqual([s["generated_at"] for s in shown], [first["generated_at"]] + [live["generated_at"]] * 2)
+
+
+class TestJoinDuringRotation(Sections):
+    def test_a_replaced_instance_never_gets_the_compact_form(self):
+        database.set_chat_webxdc(1, 999)  # the replacement is recorded; the version config is already its own
+        with patch.dict(bot._realtime_channels, clear=True):
+            bot._realtime_join(self.client, 1, 321, 1)
+            bot._realtime_join(self.client, 1, 999, 1)
+            self.assertFalse(bot._realtime_channels[321]["compact"])
+            self.assertTrue(bot._realtime_channels[999]["compact"])
 
 
 class TestRelease(unittest.TestCase):

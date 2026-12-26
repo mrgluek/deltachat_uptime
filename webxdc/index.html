@@ -115,7 +115,6 @@ function render(state) {
 }
 // A payload is a complete snapshot (never let an older one replace a newer one) or, from app version 6,
 // a delta against the previous stored update.
-const newer = state => !currentState || (state && (state.generated_at || 0) >= (currentState.generated_at || 0));
 // DELTA-BEGIN
 // Version 7 payloads send the node names once (node_names) and per monitor one status character per name ("."
 // for no vote) in "ns", latencies in "nl" and error texts in "ne". Expanded to the long form on receipt, so a
@@ -142,6 +141,9 @@ function expandNodes(payload) {
 const CLOCK_SKEW = 3600;
 const ahead = state => (state.generated_at || 0) > Date.now() / 1000 + CLOCK_SKEW;
 const DELTA_DROP = ["delta", "base", "chg", "rm"];
+// Sections a delta leaves out when they did not change, each with the fields that travel with it.
+const SECTIONS = [["events", "event_serial", "events_omitted"], ["incidents", "incidents_omitted"],
+  ["partial_outages", "partial_outages_omitted"]];
 function mergeDelta(current, delta) {
   const byId = new Map(current.monitors.map(m => [m.id, m]));
   for (const id of delta.rm || []) byId.delete(id);
@@ -149,21 +151,37 @@ function mergeDelta(current, delta) {
   const monitors = [...byId.values()].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4) || a.id - b.id);
   const next = {};
   for (const key of Object.keys(delta)) if (!DELTA_DROP.includes(key)) next[key] = delta[key];
+  for (const keys of SECTIONS) {
+    if (keys[0] in delta) continue;
+    for (const key of keys) if (key in current) next[key] = current[key];
+  }
   next.monitors = monitors;
   return next;
 }
-// Apply a delta only when we hold a state at least as new as its base and it is newer than ours;
+// Would `state` replace `held`? Never an older one, and one dated ahead of this device only over another such.
+const replaces = (state, held) => !held || (ahead(held) && !ahead(state)) ||
+  (!(ahead(state) && !ahead(held)) && (state.generated_at || 0) >= (held.generated_at || 0));
+function show(state) {
+  if (replaces(state, currentState)) render(state);
+}
+// The state the stored updates add up to. Deltas are changes against the previous stored update, so they apply
+// to this one and never to a live state, which is shown but not kept here.
+let stored;
+// Apply a delta only when we hold a stored state at least as new as its base and it is newer than that one;
 // if its base is newer than what we hold we missed an update: wait for the next snapshot.
-function acceptPayload(wire) {
+function acceptPayload(wire, live) {
   const payload = expandNodes(wire);
-  if (!payload || (currentState && ahead(payload) && !ahead(currentState))) return;
+  if (!payload) return;
   if (payload.delta) {
-    if (!currentState) return;
-    const held = currentState.generated_at || 0;
-    if (payload.generated_at > held && payload.base <= held) render(mergeDelta(currentState, payload));
+    if (!stored || (ahead(payload) && !ahead(stored))) return;
+    const held = stored.generated_at || 0;
+    if (!(payload.generated_at > held && payload.base <= held)) return;
+    stored = mergeDelta(stored, payload);
+    show(stored);
     return;
   }
-  if (newer(payload) || (ahead(currentState) && !ahead(payload))) render(payload);
+  if (!live && Array.isArray(payload.monitors) && replaces(payload, stored)) stored = payload;
+  show(payload);
 }
 // DELTA-END
 // Core replays history in serial order.
@@ -206,7 +224,7 @@ function startLive() {
     lastLive = Date.now();
     liveStatus(`Live · checked ${new Date().toLocaleTimeString()}`);
     if (first) { clearInterval(timer); timer = setInterval(liveTick, 60 * 1000); }
-    acceptPayload(msg.u.payload);
+    acceptPayload(msg.u.payload, true);
   });
   lastLive = 0;
   joinedLive = Date.now();

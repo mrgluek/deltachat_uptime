@@ -8688,9 +8688,25 @@ def _monitor_sig(monitor: dict) -> str:
     return hashlib.sha1(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:8]
 
 
-def _status_sent_record(state: dict) -> dict:
-    """What a delta needs to know about the last update sent to an instance (about 4 KB for 84 monitors)."""
-    return {"g": state["generated_at"], "m": {str(m["id"]): _monitor_sig(m) for m in state["monitors"]}}
+# Sections a version 7 delta leaves out when they are as in the previous update, each with the fields that travel
+# with it; webxdc/index.html keeps the held ones (SECTIONS there).
+_STATUS_SECTIONS = (("events", "event_serial", "events_omitted"), ("incidents", "incidents_omitted"),
+                    ("partial_outages", "partial_outages_omitted"))
+
+
+def _status_section_sigs(state: dict) -> dict:
+    return {keys[0]: hashlib.sha1(json.dumps([state.get(key) for key in keys], ensure_ascii=False,
+                                             separators=(",", ":")).encode()).hexdigest()[:8]
+            for keys in _STATUS_SECTIONS}
+
+
+def _status_sent_record(state: dict, compact: bool = False) -> dict:
+    """What a delta needs to know about the last update sent to an instance (about 4 KB for 84 monitors).
+    compact: also the section hashes of a version 7 instance; taken from the state as trimmed for that update."""
+    record = {"g": state["generated_at"], "m": {str(m["id"]): _monitor_sig(m) for m in state["monitors"]}}
+    if compact:
+        record["s"] = _status_section_sigs(state)
+    return record
 
 
 def _load_status_sent(raw):
@@ -8714,7 +8730,14 @@ def _status_delta_json(state: dict, prev: dict, record: dict, limit: int, info_l
     rm = [int(i) for i in old if i not in new]
     payload = {"v": WEBXDC_DELTA_APP_VERSION, "delta": 1, "base": prev["g"], "generated_at": state["generated_at"],
                "chg": chg, "rm": rm}
+    unchanged = set()
+    if compact and isinstance(prev.get("s"), dict):  # a record without hashes (first delta) sends every section
+        for keys in _STATUS_SECTIONS:
+            if prev["s"].get(keys[0]) == record["s"][keys[0]]:
+                unchanged.update(keys)
     for key, value in state.items():
+        if key in unchanged:
+            continue
         if key in ("chat", "counts", "events", "event_serial", "incidents", "partial_outages") or key.endswith("_omitted"):
             payload[key] = value
     if compact:  # the names of this delta's own monitors: the app expands them on receipt, whatever the base used
@@ -9217,7 +9240,7 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
         database.set_config(f"webxdc_attempt_revision:{chat_id}", revision)
         database.set_config(f"webxdc_urgent_seen:{chat_id}", urgent_revision)
         count = int(database.get_config(f"webxdc_update_count:{chat_id}") or 0)
-        sent_record = _status_sent_record(state) if delta_app else None
+        sent_record = _status_sent_record(state, compact) if delta_app else None
         if delta_app and not first_state and not refresh_due and count % STATUS_DELTA_EVERY != 0:
             # One batched read for the previous-state record and the switch; no per-monitor work.
             sent_key, mode_key = f"webxdc_sent:{chat_id}", "status_app_delta"
@@ -9227,7 +9250,12 @@ def _deliver_status_app(chat_id, bot, accid, known_msg_id=None):
                 delta = _status_delta_json(state, prev, sent_record, limit, info_line, len(update.encode()), compact)
                 if delta is not None:
                     update = delta
-        bot.rpc.send_webxdc_status_update(accid, msg_id, update, status_app_summary(state))
+        try:
+            bot.rpc.send_webxdc_status_update(accid, msg_id, update, status_app_summary(state))
+        except Exception:
+            if compact:  # it may have gone out anyway: forget the record, so the next update is a full snapshot
+                database.set_config(f"webxdc_sent:{chat_id}", "")
+            raise
         record_sent_mail("status_app")
         stat_event("mail_out")
         database.set_chat_webxdc(chat_id, msg_id, digest, now)
@@ -9571,9 +9599,12 @@ def _realtime_join(bot, accid, msg_id, chat_id) -> None:
     with _realtime_lock:
         if msg_id in _realtime_channels:
             return
-    # The version of an instance never changes: read once per joined channel, outside the lock. During a rotation
-    # a new instance may still read the previous version, whose long form it also understands.
-    compact = _status_app_has_compact(database.get_config(f"webxdc_app_version:{chat_id}"))
+    # The version of an instance never changes: read once per joined channel, outside the lock. The version config
+    # is the chat's, so it is read first and counts only if msg_id is still the chat's instance after it: a replaced
+    # instance never gets the new form. A new one may still read the previous version, whose long form it also
+    # understands.
+    compact = (_status_app_has_compact(database.get_config(f"webxdc_app_version:{chat_id}"))
+               and database.get_chat_webxdc(chat_id)["webxdc_msg_id"] == msg_id)
     with _realtime_lock:
         if msg_id in _realtime_channels:
             return

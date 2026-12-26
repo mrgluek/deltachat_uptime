@@ -45,6 +45,9 @@ def apply_delta(current, delta):
     for m in delta.get("chg", []):
         by_id[m["id"]] = m
     nxt = {k: v for k, v in delta.items() if k not in ("delta", "base", "chg", "rm")}
+    for keys in bot._STATUS_SECTIONS:  # a section the delta leaves out is as it was (3.3.11)
+        if keys[0] not in delta:
+            nxt.update({key: current[key] for key in keys if key in current})
     nxt["monitors"] = sorted(by_id.values(), key=js_order)
     return nxt
 
@@ -366,7 +369,6 @@ class TestAppMerge(unittest.TestCase):
         harness = ("const order = {down: 0, partial: 1, up: 2, paused: 3};\n"
                    "let currentState; let rendered = [];\n"
                    "function render(s) { currentState = s; rendered.push(s); }\n"
-                   "const newer = state => !currentState || (state && (state.generated_at || 0) >= (currentState.generated_at || 0));\n"
                    + code + "\n"
                    "const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
                    "for (const p of cases) acceptPayload(p);\n"

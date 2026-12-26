@@ -22,8 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def run(mode, monitors, nodes, updates, version="6", fixture=None, payloads=None):
-    """fixture(database, chat_id, i, now) -> (url, name, votes, status) overrides the plain all-up monitors and may
-    add journal data; payloads, a list, collects the sent updates."""
+    """fixture, if given, replaces the plain all-up monitors: monitor(i) -> (url, name, votes, status),
+    journal(database, rids, now) adds journal data once and tick(database, rids, i, now) makes further changes before
+    update i. payloads, a list, collects the sent updates."""
     import bot
     import database
     from outbox import Outbox
@@ -77,6 +78,8 @@ def run(mode, monitors, nodes, updates, version="6", fixture=None, payloads=None
                         with database._writer_transaction() as conn:
                             conn.execute("UPDATE resources SET status=?, last_changed=? WHERE id=?",
                                          ("down" if status == "up" else "up", clock["now"], rid))
+                    if fixture:
+                        fixture.tick(database, rids, i, clock["now"])
                 before = rpc.send_webxdc_status_update.call_count
                 t0 = time.process_time()
                 bot._deliver_status_app(1, client, 1, known_msg_id=321)

@@ -1072,7 +1072,17 @@ def target_host(url: str) -> str:
     return url.rstrip(".")
 
 
-# Resource functions
+# An HTTP(S) URL with an empty path and the same URL with "/" are one target. Nothing else is merged.
+_HTTP_ROOT_RE = re.compile(r'^(https?://[^/?#]+)/?([?#].*)?\Z', re.IGNORECASE | re.DOTALL)
+
+def root_url_forms(url: str) -> tuple[str, str]:
+    """The two spellings of a root HTTP(S) URL, without and with "/"; any other target twice as it is."""
+    m = _HTTP_ROOT_RE.match(url)
+    if not m:
+        return url, url
+    host, rest = m.group(1), m.group(2) or ""
+    return host + rest, host + "/" + rest
+
 def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval: int = 60, expected_keyword: str = None, http_method: str = None, *, added_by: str = None, limits: bool = False) -> int:
     """Adds a monitor. A chat holds at most MAX_MONITORS_PER_CHAT. With `limits` (set for every sender but
     the admin), a chat also holds at most MAX_MONITORS_PER_HOST monitors of one host, one sender (`added_by`)
@@ -1083,7 +1093,8 @@ def add_resource(dc_chat_id: int, url: str, name: str, check_type: str, interval
         # Serialize count + insertion across connections as well as threads. Existing rows are untouched.
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        if cursor.execute("SELECT 1 FROM resources WHERE dc_chat_id = ? AND url = ?", (dc_chat_id, url)).fetchone():
+        if cursor.execute("SELECT 1 FROM resources WHERE dc_chat_id = ? AND url IN (?, ?)",
+                          (dc_chat_id, *root_url_forms(url))).fetchone():
             return None
         count = cursor.execute("SELECT COUNT(*) FROM resources WHERE dc_chat_id = ?", (dc_chat_id,)).fetchone()[0]
         if count >= MAX_MONITORS_PER_CHAT:
@@ -1581,6 +1592,7 @@ def get_resources_by_target(dc_chat_id: int, target: str) -> list[dict]:
         return []
     target_clean_slash = target_clean.rstrip('/')
     target_no_scheme = re.sub(r'^https?://', '', target_clean).rstrip('/')
+    target_forms = root_url_forms(target_clean)
     resources = get_resources(dc_chat_id)
     
     exact_url_matches = []
@@ -1593,7 +1605,7 @@ def get_resources_by_target(dc_chat_id: int, target: str) -> list[dict]:
         r_url_no_scheme = re.sub(r'^https?://', '', r_url).rstrip('/')
         r_name = r.get("name", "").strip().lower()
         
-        if r_url == target_clean or r_url_slash == target_clean_slash:
+        if r_url in target_forms or r_url_slash == target_clean_slash:
             exact_url_matches.append(r)
         elif r_name == target_clean:
             exact_name_matches.append(r)

@@ -53,6 +53,8 @@ services:
       - SOURCES_ENABLED=${SOURCES_ENABLED:-1}
       - SOURCE_LOCAL_FAIL_VOTES=${SOURCE_LOCAL_FAIL_VOTES:-1}
       - YGG_ENABLED=${YGG_ENABLED:-0}
+      # 3.3.10: TCP self-test override (0 = never judge TCP ports, 1 = no self-test), passed only when set
+      - TCP_RELIABLE
       # 3.3.8: see .env.example and the README. The first three are passed only when set
       - BLOCKED_ADDRESSES
       - ADMIN_DC_EMAIL

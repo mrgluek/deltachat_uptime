@@ -732,6 +732,7 @@ class TestUptimeBot(unittest.TestCase):
 
     def test_check_host_internet_connectivity(self):
         import asyncio
+        self.enterContext(patch.dict(os.environ, {"TCP_RELIABLE": "1"}))  # no TCP self-test pass here
         bot._canary_last_checked = 0.0
         bot._host_outage_active = False
         

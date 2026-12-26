@@ -189,6 +189,7 @@ class TestDnsPinning(unittest.TestCase):
         bot._dns_cache.clear()
         self._selftest = (bot._icmp_selftest_ok, bot._icmp_selftest_at)
         bot._icmp_selftest_ok, bot._icmp_selftest_at = True, time.monotonic()  # no ICMP self-test pass here
+        self.enterContext(patch.dict(os.environ, {"TCP_RELIABLE": "1"}))  # nor a TCP one (connects are mocked)
 
     def tearDown(self):
         bot._icmp_selftest_ok, bot._icmp_selftest_at = self._selftest

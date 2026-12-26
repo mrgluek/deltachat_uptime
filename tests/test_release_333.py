@@ -82,6 +82,7 @@ class YggEnabled(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.enterContext(patch.object(bot, "YGG_ENABLED", True))
+        self.enterContext(patch.dict(os.environ, {"TCP_RELIABLE": "1"}))  # no self-test: connects are mocked
 
 
 class TestYggProbes(YggEnabled):
@@ -123,6 +124,9 @@ class TestYggProbes(YggEnabled):
 
 class TestNodeWithoutYgg(unittest.IsolatedAsyncioTestCase):
     """A node that is not set up for Yggdrasil abstains and never touches the network for such a target."""
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"TCP_RELIABLE": "1"}))  # no TCP self-test pass here
 
     async def test_every_type_abstains(self):
         targets = [("ping", YGG), ("tcp", f"[{YGG}]:443"), ("http", f"http://[{YGG}]/"),

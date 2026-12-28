@@ -41,7 +41,7 @@ from monitor_names import short_monitor_name
 import aiohttp
 import aiohttp.abc
 from aiohttp import web
-from deltachat2 import events, MsgData, JsonRpcError, MessageState
+from deltachat2 import events, MsgData, JsonRpcError, MessageState, MessageViewtype
 from deltabot_cli import BotCli
 
 try:
@@ -88,7 +88,7 @@ from outbox import SKIP_SEND, record_sent_mail
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("uptime_bot")
-VERSION = "3.3.12"
+VERSION = "3.4.0"
 SYNC_MAX_BYTES = 64 * 1024
 PEER_BATCH_MAX_BYTES = 512 * 1024  # CHECK_BATCH_REQ/RESP: 100 targets of at most 2.3 KB each
 PEER_SMALL_MAX_BYTES = 16 * 1024  # HELLO, HELLO_ACK, CHECK_REQ, CHECK_RESP: a few hundred bytes in practice
@@ -1011,6 +1011,8 @@ _canary_cache_lock = asyncio.Lock()
 _canary_last_checked = 0.0
 _canary_last_result = True
 _host_outage_active = False
+_host_outage_since = 0.0
+HOST_OUTAGE_GAP_MIN_SECONDS = 60  # a shorter loss costs no check, and a flapping link would add a row each time
 
 # A root NS query as DNS over TCP wants it (length first), for where a connect alone proves nothing
 _CANARY_DNS_QUERY = bytes.fromhex("0011" "0000" "0100" "0001" "0000" "0000" "0000" "00" "0002" "0001")
@@ -1038,7 +1040,7 @@ async def _test_single_canary(host: str, port: int, timeout: float, need_reply: 
 
 async def check_host_internet_connectivity(timeout: float = 2.5, max_age: float = 5.0) -> bool:
     """Verifies that the bot host has outbound internet connectivity via fast canary checks."""
-    global _canary_last_checked, _canary_last_result, _host_outage_active
+    global _canary_last_checked, _canary_last_result, _host_outage_active, _host_outage_since
     now = time.time()
     
     if now - _canary_last_checked < max_age:
@@ -1061,10 +1063,16 @@ async def check_host_internet_connectivity(timeout: float = 2.5, max_age: float 
             if not _host_outage_active:
                 logger.warning("Host network outage detected! Canary checks failed. Suppressing false DOWN alerts.")
                 _host_outage_active = True
+                _host_outage_since = _canary_last_checked
         else:
             if _host_outage_active:
                 logger.info("Host network connectivity restored.")
                 _host_outage_active = False
+                if _host_outage_since and _canary_last_checked - _host_outage_since >= HOST_OUTAGE_GAP_MIN_SECONDS:
+                    try:
+                        await run_db(database.record_gap, _host_outage_since, _canary_last_checked, "net")
+                    except Exception:
+                        logger.exception("Could not record the host network outage")
                 
         return is_online
 
@@ -8690,6 +8698,10 @@ async def _flush_peer_metrics_periodically():
 
 def start_monitoring_thread():
     global async_event_loop
+    try:
+        database.record_startup_gap()  # before the first check moves last_checked
+    except Exception:
+        logger.exception("Could not record the time the bot was not running")
     dc_outbox.start()  # from now on messages are queued and paced instead of sent inline
     loop = asyncio.new_event_loop()
     async_event_loop = loop
@@ -10957,6 +10969,7 @@ def help_command(bot, accid, event):
         f"/alertmode [quorum|local] — Alert when most nodes cannot reach a target (default), or on this node's checks only\n"
         f"/events — View incident history and active outages\n"
         f"/history [id] — View downtime history for monitors\n"
+        f"/graph [id] — Picture of a monitor: last 24 hours and 30 days\n"
         f"/sync — Synchronize monitors with other bots in the chat\n"
         f"/donate — Support bot development ❤️\n"
         f"/help — Show this help message\n\n"
@@ -12328,6 +12341,138 @@ def history_command(bot, accid, event):
         lines += [_format_partial_outage_line(po) for po in partials]
                 
     _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
+
+# /graph: a picture of one monitor's history. On demand only; one worker thread reads, draws and sends,
+# one picture at a time, so neither the scheduler loop nor the handling of incoming messages waits for it.
+GRAPH_REPEAT_SECONDS = 60      # the same monitor in the same chat
+GRAPH_CHAT_LIMIT = 10          # pictures per chat ...
+GRAPH_CHAT_WINDOW = 600        # ... in this many seconds
+GRAPH_UNCHECKED_SECONDS = 600  # at least this long without a check (and 3 intervals) is "not checked"
+GRAPH_FILE_MAX_AGE = 3600      # a picture whose send failed is removed by a later command
+GRAPH_SEND_TTL = 1800          # a send still queued by then is dropped, before its file is removed
+_graph_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="uptime_graph")
+_graph_sent = {}       # (accid, chat, monitor) -> monotonic time; both only touched by the graph thread
+_graph_chat_sent = {}  # (accid, chat) -> deque of monotonic times
+
+
+def _graph_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(database.DB_PATH)), "graph_tmp")
+
+
+def _remove_old_graphs(directory: str):
+    cutoff = time.time() - GRAPH_FILE_MAX_AGE
+    for entry in os.scandir(directory):
+        with contextlib.suppress(OSError):
+            if entry.stat().st_mtime < cutoff:
+                os.remove(entry.path)
+
+
+def _graph_refusal(accid, chat_id, monitor_id) -> str | None:
+    """Why this picture may not be drawn now, or None. Also forgets what is too old to count."""
+    now = time.monotonic()
+    for key in [k for k, at in _graph_sent.items() if now - at >= GRAPH_REPEAT_SECONDS]:
+        del _graph_sent[key]
+    for key, times in list(_graph_chat_sent.items()):
+        while times and now - times[0] >= GRAPH_CHAT_WINDOW:
+            times.popleft()
+        if not times:
+            del _graph_chat_sent[key]
+    if (accid, chat_id, monitor_id) in _graph_sent:
+        return f"⏳ The graph of monitor ID `{monitor_id}` was sent less than a minute ago."
+    if len(_graph_chat_sent.get((accid, chat_id), ())) >= GRAPH_CHAT_LIMIT:
+        return (f"⏳ This chat got {GRAPH_CHAT_LIMIT} graphs in the last {GRAPH_CHAT_WINDOW // 60} minutes. "
+                "Try again later.")
+    return None
+
+
+def _draw_graph(accid, chat_id, monitor_id) -> tuple[str, str | None]:
+    """(text, picture file or None) that answers /graph <id>."""
+    import graph  # loads Pillow only on a node that is asked for a picture
+    now = int(time.time())
+    start = graph.window_start(now)
+    history = database.get_graph_history(monitor_id, chat_id, start)
+    if history is None:
+        return f"❌ Monitor ID `{monitor_id}` not found in this chat.", None
+    monitor = history["monitor"]
+    last_checked = monitor["last_checked"]
+    if not last_checked and not history["downs"] and not history["partials"]:
+        return f"⏳ No results yet for monitor ID `{monitor_id}`.", None
+    refusal = _graph_refusal(accid, chat_id, monitor_id)
+    if refusal:
+        return refusal, None
+
+    created = monitor["created_at"] or 0
+    # Before the monitor existed there is one reason only
+    gaps = [(max(a, created), b, kind) for a, b, kind in history["gaps"] if b > created]
+    if created > start:
+        gaps.append((start, created, "added"))
+    interval = effective_check_interval(max(10, monitor["interval"] or 60), monitor["status"],
+                                        monitor["last_changed"], now)
+    if last_checked and now - last_checked > max(GRAPH_UNCHECKED_SECONDS, 3 * interval):
+        gaps.append((last_checked, now, "unchecked"))
+    report = graph.build(now, history["downs"], history["partials"], gaps)
+
+    since = int(monitor["gaps_since"] or 0)
+    node_only = (database.is_local_only_url(monitor["url"]) or monitor["alert_mode"] == "local"
+                 or not monitor["has_live_peers"])
+    text = graph.caption(monitor["name"], monitor_id, report, node_only=node_only,
+                         unrecorded_before=since if since > max(start, created) else None)
+    picture = graph.render(monitor_id, report)
+
+    directory = _graph_dir()
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    _remove_old_graphs(directory)
+    path = os.path.join(directory, f"graph-{monitor_id}-{secrets.token_hex(4)}.png")
+    with open(path, "wb") as out:
+        out.write(picture)
+    _graph_sent[(accid, chat_id, monitor_id)] = time.monotonic()
+    _graph_chat_sent.setdefault((accid, chat_id), collections.deque()).append(time.monotonic())
+    return text, path
+
+
+def _send_graph(bot, accid, chat_id, monitor_id):
+    try:
+        text, path = _draw_graph(accid, chat_id, monitor_id)
+        if path is None:
+            _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text))
+            return
+
+        def remove():
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+        _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text=text, file=path, viewtype=MessageViewtype.IMAGE),
+                                after_send=remove, expires_in=GRAPH_SEND_TTL)
+    except Exception:
+        logger.exception("Could not draw or send the graph of monitor %s", monitor_id)
+        _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Could not draw the graph."))
+
+
+@dc_cli.on(events.NewMessage(command="/graph"))
+@command_budget
+def graph_command(bot, accid, event):
+    msg = event.msg
+    chat_id = msg.chat_id
+    payload = (event.payload or "").strip()
+
+    if not payload:
+        resources = database.get_resources(chat_id)
+        if not resources:
+            _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(
+                text="ℹ️ No resources monitored in this chat. Add one with `/add <target>`."))
+            return
+        # No percentages here: they would be one query per monitor, and /graph counts them differently
+        lines = ["📈 **Monitor Graphs**\n", "Use `/graph <id>` for the last 24 hours and 30 days of a monitor.\n",
+                 "**Monitors in this chat:**"]
+        lines += [f"• `ID: {r['id']}` **{r['name'] or r['url']}**" for r in resources]
+        _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="\n".join(lines)))
+        return
+
+    if not re.fullmatch(r"[0-9]{1,18}", payload):
+        _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ Invalid monitor ID. Usage: `/graph <id>`"))
+        return
+    return _graph_executor.submit(_send_graph, bot, accid, chat_id, int(payload))
+
 
 @dc_cli.on(events.NewMessage(command="/sync"))
 @command_budget

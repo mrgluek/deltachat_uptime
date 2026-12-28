@@ -27,6 +27,9 @@ def seed_cleanup(conn):
                            ("partial_outages", "id, resource_id, ended_at")):
         conn.executemany(f"INSERT INTO {table}({columns}) VALUES (?, 1, ?)",
                          [(1, None), (2, cutoff - 1), (3, cutoff)])
+    conn.execute("DELETE FROM history_gaps")
+    conn.executemany("INSERT INTO history_gaps(id, resource_id, started_at, ended_at, kind) VALUES (?, 1, 1, ?, 'pause')",
+                     [(1, database._OPEN_GAP), (2, cutoff - 1), (3, cutoff)])
     conn.executemany("INSERT INTO incidents(id, dc_chat_id, status, started_at, resolved_at) VALUES (?, 42, ?, 1, ?)",
                      [(1, "ongoing", None), (2, "resolved", cutoff - 1), (3, "resolved", cutoff)])
     conn.executemany("INSERT INTO config VALUES (?, ?)", [
@@ -286,7 +289,7 @@ class DatabaseLoadTests(unittest.TestCase):
         deleted = database.cleanup_old_records()
         self.assertTrue(all(count == 1 for table, count in deleted.items() if table != "ping_baselines"), deleted)
         with database._writer_transaction() as conn:
-            for table in ("downtime_events", "partial_outages", "incidents"):
+            for table in ("downtime_events", "partial_outages", "history_gaps", "incidents"):
                 self.assertEqual(conn.execute(f"SELECT id FROM {table} ORDER BY id").fetchall(), [(1,), (3,)])
             self.assertEqual([key for key, in conn.execute(
                 "SELECT key FROM config WHERE key LIKE 'journal%' ORDER BY key"

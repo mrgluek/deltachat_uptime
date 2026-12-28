@@ -27,6 +27,7 @@ Additionally, it automatically generates a secure, beautiful web status dashboar
 - 📜 **Detailed Outage & Incident History:**
   - `/events` (or `/incidents`) — View the chat's historical incident log, active outages, and total downtime durations.
   - `/history [id]` — Inspect recent downtime events for a specific monitor with failure reasons, error codes, and recovery timestamps.
+  - `/graph <id>` — A picture of the last 24 hours and of the last 30 days, one row per day: down, partial and periods without data (see below).
 - 🌐 **Host Outage Protection & Circuit Breaker:**
   - Automatically verifies host internet connectivity via high-speed canary checks (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `1.0.0.1`) before declaring any resource DOWN.
   - If the bot host itself loses internet access, false mass-downtime alerts and false downtime logs are suppressed, keeping 30-day uptime metrics accurate.
@@ -139,9 +140,18 @@ A plain `/help` sent in a group chat is answered in a private 1:1 chat with the 
 - `/alertmode [quorum|local]` — How this chat is alerted: `quorum` (default) — DOWN when most nodes cannot reach a target, DEGRADED notice when some cannot; `local` — this node's checks only.
 - `/events` — View recent incidents and active outages for this chat.
 - `/history [id]` — View downtime history for monitors.
+- `/graph <id>` — Picture of one monitor of this chat: the last 24 hours and the last 30 days; without an id, the list of monitors (see below).
 - `/sync` — Synchronize monitored resources with other bots in the same chat (rate-limited to 1/minute for non-admins).
 - `/donate` — Support bot development ❤️
 - `/help` — View available commands and system information.
+
+### Graph (`/graph`)
+
+`/graph 42` sends one picture and a caption: an exact timeline of the last 24 hours, then 30 days with one row per day, all in UTC. Red is down, orange is partial (some nodes cannot reach the target), hatched is no data, pale green is everything else. The shortest mark is a few pixels wide, so read exact durations from the numbers. Any member of the chat can ask, only for that chat's monitors. The picture shows the monitor's number, never its name or address; the name is in the caption.
+
+The percentage is the share of the time with data that was not down (partial outages are not downtime). There is no data before the monitor was added, while the bot was not running, while the host had no network (losses of a minute or more), during a pause, while the bot was removed from the chat and when checks stopped. `/history` and `/list` do not leave these periods out, so their percentages can differ. Bot stops, network losses and pauses are recorded from 3.4.0 on and kept for 90 days; the caption says so while the picture reaches back further.
+
+Limits: the same monitor once a minute per chat, 10 pictures per 10 minutes per chat. Pictures are drawn one at a time, only on request.
 
 ### Outage report delays (`/report`)
 

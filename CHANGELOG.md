@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-28
+
+Nodes on 3.3.x and this release work together in both directions; the wire format between bots is unchanged, the database gets one new table (`history_gaps`), no new dependency and no `.env` change. An older version ignores the table. After a rollback and back, a pause that was resumed or a chat that was re-added on the older version can still show as no data.
+
+### Added
+- **`/graph <id>`: a picture of a monitor's last 24 hours and 30 days** (one row per day, UTC), with a caption that gives the percentage, the number of outages and the downtime for both, partial outages over 30 days and why data is missing. `/graph` alone lists the chat's monitors. Same access as `/history`; a monitor of another chat and one that does not exist get the same answer. The picture names the monitor by number only; the caption has the name, never the address or an error text. Drawn with Pillow (already a dependency), about 30 KB. At most once a minute per monitor and 10 per 10 minutes per chat.
+- **Periods without data are recorded** (`history_gaps`, kept 90 days), so the graph does not draw them as up: the bot not running (at start, when the last check is more than 5 minutes old), the host without network for a minute or more (written when it comes back), pauses (`/pause`, ended early by `/resume` or a new pause) and chats the bot was removed from. Time before the monitor was added and a monitor whose checks stopped are worked out when the picture is drawn. What was paused at the upgrade is recorded; earlier stops and pauses are not, and the caption says so while the picture reaches back that far.
+
+### Load
+What runs: nothing new on a timer and no new write per check. `/graph <id>` runs on request only, in one worker thread of its own: one database connection and 4 SELECTs however many events there are (on top of what every command does: command budget and sender check), no core call except the reply, no network call. The writes: one when the bot starts after a stop, one when the host network comes back, one or two statements inside the existing transaction of `/pause`, `/resume` and of a chat being removed or added back, and one more `DELETE` in the daily cleanup.
+
+There was no such command before. Measured after, with 200 monitors and 90 days of history (about 120,000 events) on a development Mac:
+
+| `/graph <id>` | 24 events | 1,537 events in 30 days |
+|---|---|---|
+| Database connections, SELECTs | 1, 4 | 1, 4 |
+| CPU per picture, median | 10 ms | 13 ms |
+| Picture | 26 KB | 32 KB |
+
+In a `python:3.11-slim` container on the same Mac the worst case takes 18 ms to draw; memory grew by 13 MiB with the first pictures and stayed there over 1,000. A production host was not measured. `tests/test_release_340.py` checks the connection and query count at 10 and at 1,500 events and that no query scans a history table.
+
 ## [3.3.12] - 2026-12-26
 
 Nodes on 3.3.11 and this release work together in both directions; the wire format and the database schema are unchanged, and no `.env` change is needed.

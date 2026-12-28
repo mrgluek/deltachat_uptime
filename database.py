@@ -393,6 +393,9 @@ def _connect(timeout: float = 10.0):
                     del _opening_readers[identity]
 
 
+_OPEN_GAP = 1 << 62  # ended_at of a gap that has no planned end
+
+
 def init_db():
     with _writer_transaction() as conn:
         _invalidate_local_node_name_cache()
@@ -899,6 +902,30 @@ def init_db():
             )
         ''')
 
+        # Periods without data (/graph): a row per bot stop or host network loss (resource_id NULL),
+        # and per monitor for a pause or a chat the bot was removed from
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS history_gaps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_id INTEGER,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                kind TEXT NOT NULL
+            )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_history_gaps_resource ON history_gaps(resource_id, ended_at)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_history_gaps_ended ON history_gaps(ended_at)')
+        now = int(time.time())
+        cursor.execute("INSERT OR IGNORE INTO config(key, value) VALUES ('history_gaps_since', ?)", (str(now),))
+        if cursor.rowcount:  # first start with this table: what is paused right now is known
+            cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                           "SELECT id, ?, maintenance_until, 'pause' FROM resources WHERE maintenance_until > ?",
+                           (now, now))
+            cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                           "SELECT r.id, c.abandoned_at, ?, 'chat' FROM resources r "
+                           "JOIN chats c ON c.dc_chat_id = r.dc_chat_id WHERE c.abandoned_at IS NOT NULL",
+                           (_OPEN_GAP,))
+
 # Config functions
 # Bumped when a setting that decides who votes on a monitor changes; bot caches built from them check it
 quorum_generation = 0
@@ -1165,7 +1192,16 @@ def set_resource_maintenance(dc_chat_id: int, resource_id: int, until_ts: int) -
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE resources SET maintenance_until = ? WHERE dc_chat_id = ? AND id = ?", (until_ts, dc_chat_id, resource_id))
-        return cursor.rowcount > 0
+        if cursor.rowcount <= 0:
+            return False
+        # The pause in the history (/graph): a new one or a resume ends the one before
+        now = int(time.time())
+        cursor.execute("UPDATE history_gaps SET ended_at = ? WHERE resource_id = ? AND kind = 'pause' AND ended_at > ?",
+                       (now, resource_id, now))
+        if until_ts > now:
+            cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) VALUES (?, ?, ?, 'pause')",
+                           (resource_id, now, until_ts))
+        return True
 
 def update_resource_latency(resource_id: int, latency_ms: int):
     with _writer_transaction() as conn:
@@ -1190,6 +1226,71 @@ def set_chat_abandoned(dc_chat_id: int, abandoned_at: int | None):
     get_or_create_chat_token(dc_chat_id)  # the chats row may not exist yet
     with _writer_transaction() as conn:
         conn.execute("UPDATE chats SET abandoned_at = ? WHERE dc_chat_id = ?", (abandoned_at, dc_chat_id))
+        now = int(time.time())
+        conn.execute("UPDATE history_gaps SET ended_at = ? WHERE kind = 'chat' AND ended_at > ? "
+                     "AND resource_id IN (SELECT id FROM resources WHERE dc_chat_id = ?)", (now, now, dc_chat_id))
+        if abandoned_at is not None:
+            conn.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                         "SELECT id, ?, ?, 'chat' FROM resources WHERE dc_chat_id = ?",
+                         (abandoned_at, _OPEN_GAP, dc_chat_id))
+
+
+def record_gap(started_at: int, ended_at: int, kind: str):
+    """A period without data for every monitor of this node (kind: bot_stop, net)."""
+    with _writer_transaction() as conn:
+        conn.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) VALUES (NULL, ?, ?, ?)",
+                     (int(started_at), int(ended_at), kind))
+
+
+def record_startup_gap(now: int | None = None, min_seconds: int = 300) -> int | None:
+    """At start, before the first check: the time since the last stored check, when it is long enough
+    to mean the bot was not running. Returns where that gap began, or None."""
+    now = int(now or time.time())
+    with _writer_transaction() as conn:
+        last = conn.execute("SELECT MAX(last_checked) FROM resources").fetchone()[0]
+        if not last or now - last <= min_seconds:
+            return None
+        # Restarts without a check in between extend one row instead of adding one each
+        if not conn.execute("UPDATE history_gaps SET ended_at = ? WHERE resource_id IS NULL AND kind = 'bot_stop' "
+                            "AND started_at = ?", (now, last)).rowcount:
+            conn.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                         "VALUES (NULL, ?, ?, 'bot_stop')", (last, now))
+        return last
+
+
+def get_graph_history(resource_id: int, dc_chat_id: int, since: int) -> dict | None:
+    """Everything /graph shows of one monitor of this chat: one connection and 4 SELECTs, however
+    many events there are. None when the chat has no such monitor."""
+    conn = _connect()
+    try:
+        cursor = conn.cursor()
+        row = cursor.execute(
+            "SELECT name, url, status, interval, created_at, last_checked, last_changed, "
+            "(SELECT value FROM config WHERE key = 'history_gaps_since'), "
+            "(SELECT value FROM config WHERE key = ?), "
+            "EXISTS (SELECT 1 FROM peers WHERE is_offline = 0) "
+            "FROM resources WHERE id = ? AND dc_chat_id = ?",
+            (f"alert_mode:{dc_chat_id}", resource_id, dc_chat_id)).fetchone()
+        if row is None:
+            return None
+        monitor = dict(zip(("name", "url", "status", "interval", "created_at", "last_checked", "last_changed",
+                            "gaps_since", "alert_mode", "has_live_peers"), row))
+        downs = cursor.execute(
+            "SELECT went_down_at, went_up_at FROM downtime_events INDEXED BY idx_downtime_resource_end "
+            "WHERE resource_id = ? AND COALESCE(went_up_at, 9223372036854775807) > ?",
+            (resource_id, since)).fetchall()
+        partials = cursor.execute(
+            "SELECT started_at, ended_at FROM partial_outages WHERE resource_id = ?1 AND ended_at > ?2 "
+            "UNION ALL SELECT started_at, ended_at FROM partial_outages WHERE resource_id = ?1 AND ended_at IS NULL",
+            (resource_id, since)).fetchall()
+        gaps = cursor.execute(
+            "SELECT started_at, ended_at, kind FROM history_gaps WHERE resource_id = ?1 AND ended_at > ?2 "
+            "UNION ALL SELECT started_at, ended_at, kind FROM history_gaps WHERE resource_id IS NULL AND ended_at > ?2",
+            (resource_id, since)).fetchall()
+    finally:
+        conn.close()
+    return {"monitor": monitor, "downs": [tuple(r) for r in downs], "partials": [tuple(r) for r in partials],
+            "gaps": [tuple(r) for r in gaps]}
 
 
 def delete_chat_data(dc_chat_id: int) -> int:
@@ -1202,6 +1303,7 @@ def delete_chat_data(dc_chat_id: int) -> int:
             invalidate_uptime_cache(rid)
             cursor.execute("DELETE FROM downtime_events WHERE resource_id = ?", (rid,))
             cursor.execute("DELETE FROM partial_outages WHERE resource_id = ?", (rid,))
+            cursor.execute("DELETE FROM history_gaps WHERE resource_id = ?", (rid,))
         cursor.execute("DELETE FROM resources WHERE dc_chat_id = ?", (dc_chat_id,))
         cursor.execute("DELETE FROM incidents WHERE dc_chat_id = ?", (dc_chat_id,))
         cursor.execute("DELETE FROM chats WHERE dc_chat_id = ?", (dc_chat_id,))
@@ -1228,6 +1330,7 @@ def delete_resource(dc_chat_id: int, resource_id: int) -> bool:
         if deleted:
             invalidate_uptime_cache(resource_id)
             cursor.execute("DELETE FROM partial_outages WHERE resource_id = ?", (resource_id,))
+            cursor.execute("DELETE FROM history_gaps WHERE resource_id = ?", (resource_id,))
             if is_local_only_url(row[0]):
                 cursor.execute("DELETE FROM downtime_events WHERE resource_id = ?", (resource_id,))
         return deleted
@@ -2194,6 +2297,7 @@ def cleanup_old_records(retention_days: int = 90) -> dict[str, int]:
                                             key="ts, kind"),
         "peer_rtt": _delete_old_rows("peer_rtt", "ts < ?", (meas_cutoff,)),
         "partial_outages": _delete_old_rows("partial_outages", "ended_at < ?", (cutoff,)),
+        "history_gaps": _delete_old_rows("history_gaps", "ended_at < ?", (cutoff,)),
         "chat_events": _delete_old_rows("chat_events", "ts < ?", (journal_cutoff,)),
         "ping_baselines": _delete_old_rows("ping_baselines", "updated_at < ?", (now - 30 * 86400,)),
     }

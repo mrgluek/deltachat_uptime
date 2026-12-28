@@ -24,6 +24,7 @@ REASONS = {
     "unchecked": "not checked",
 }
 CAPTION_RANGES = 3  # date ranges listed per reason
+UNEXPLAINED_MIN = 300  # "not checked" is listed only for a stretch this long that no other reason covers
 
 
 def window_start(now: int) -> int:
@@ -58,6 +59,21 @@ def _merge(intervals) -> list:
             out[-1][1] = max(out[-1][1], b)
         else:
             out.append([a, b])
+    return out
+
+
+def _subtract(a: int, b: int, cover, ends) -> list:
+    """The parts of [a, b) outside the merged intervals `cover`, whose end times are `ends`."""
+    out = []
+    for i in range(bisect.bisect_right(ends, a), len(cover)):
+        first, last = cover[i]
+        if first >= b:
+            break
+        if first > a:
+            out.append((a, first))
+        a = last
+    if b > a:
+        out.append((a, b))
     return out
 
 
@@ -160,6 +176,13 @@ def build(now: int, downs, partials, gaps) -> Report:
                       _count_outside(_clip(partials, t0, now), _merge(list(map(tuple, no_data)) + down_events)))
 
     clipped = [(a, b, reason) for first, last, reason in gaps for a, b in _clip([(first, last)], start, now)]
+    # A monitor is not checked while the bot is stopped, too: that is said once, by its cause.
+    # (The picture and the numbers use every gap; this is only what the caption names.)
+    explained = _merge([(a, b) for a, b, reason in clipped if reason != "unchecked"])
+    ends_explained = [b for _, b in explained]
+    clipped = [g for g in clipped if g[2] != "unchecked"] + [
+        (first, last, "unchecked") for a, b, reason in clipped if reason == "unchecked"
+        for first, last in _subtract(a, b, explained, ends_explained) if last - first >= UNEXPLAINED_MIN]
     return Report(now, window(now - DAY), window(start), clipped)
 
 

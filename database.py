@@ -903,7 +903,7 @@ def init_db():
         ''')
 
         # Periods without data (/graph): a row per bot stop or host network loss (resource_id NULL),
-        # and per monitor for a pause or a chat the bot was removed from
+        # and per monitor for a pause, a chat the bot was removed from or a time it was not checked
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS history_gaps (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -917,14 +917,26 @@ def init_db():
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_history_gaps_ended ON history_gaps(ended_at)')
         now = int(time.time())
         cursor.execute("INSERT OR IGNORE INTO config(key, value) VALUES ('history_gaps_since', ?)", (str(now),))
-        if cursor.rowcount:  # first start with this table: what is paused right now is known
-            cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
-                           "SELECT id, ?, maintenance_until, 'pause' FROM resources WHERE maintenance_until > ?",
-                           (now, now))
-            cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
-                           "SELECT r.id, c.abandoned_at, ?, 'chat' FROM resources r "
-                           "JOIN chats c ON c.dc_chat_id = r.dc_chat_id WHERE c.abandoned_at IS NOT NULL",
-                           (_OPEN_GAP,))
+        _reconcile_history_gaps(cursor, now)
+
+def _reconcile_history_gaps(cursor, now: int):
+    """At every start: pauses and removed chats as they are now. An older version (before this table,
+    or after a rollback) pauses, resumes and re-adds without recording it. Writes nothing otherwise."""
+    cursor.execute("UPDATE history_gaps SET ended_at = ? WHERE kind = 'pause' AND ended_at > ? AND ended_at IS NOT "
+                   "(SELECT maintenance_until FROM resources WHERE id = history_gaps.resource_id)", (now, now))
+    cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                   "SELECT id, ?, maintenance_until, 'pause' FROM resources r WHERE maintenance_until > ? "
+                   "AND NOT EXISTS (SELECT 1 FROM history_gaps g WHERE g.resource_id = r.id AND g.kind = 'pause' "
+                   "AND g.ended_at = r.maintenance_until)", (now, now))
+    removed = ("SELECT r.id FROM resources r JOIN chats c ON c.dc_chat_id = r.dc_chat_id "
+               "WHERE c.abandoned_at IS NOT NULL")
+    cursor.execute(f"UPDATE history_gaps SET ended_at = ? WHERE kind = 'chat' AND ended_at > ? "
+                   f"AND resource_id NOT IN ({removed})", (now, now))
+    cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                   "SELECT r.id, c.abandoned_at, ?, 'chat' FROM resources r JOIN chats c ON c.dc_chat_id = r.dc_chat_id "
+                   "WHERE c.abandoned_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM history_gaps g "
+                   "WHERE g.resource_id = r.id AND g.kind = 'chat' AND g.ended_at > ?)", (_OPEN_GAP, now))
+
 
 # Config functions
 # Bumped when a setting that decides who votes on a monitor changes; bot caches built from them check it
@@ -1265,7 +1277,7 @@ def get_graph_history(resource_id: int, dc_chat_id: int, since: int) -> dict | N
     try:
         cursor = conn.cursor()
         row = cursor.execute(
-            "SELECT name, url, status, interval, created_at, last_checked, last_changed, "
+            "SELECT name, url, type, status, interval, created_at, last_checked, last_changed, "
             "(SELECT value FROM config WHERE key = 'history_gaps_since'), "
             "(SELECT value FROM config WHERE key = ?), "
             "EXISTS (SELECT 1 FROM peers WHERE is_offline = 0) "
@@ -1273,7 +1285,7 @@ def get_graph_history(resource_id: int, dc_chat_id: int, since: int) -> dict | N
             (f"alert_mode:{dc_chat_id}", resource_id, dc_chat_id)).fetchone()
         if row is None:
             return None
-        monitor = dict(zip(("name", "url", "status", "interval", "created_at", "last_checked", "last_changed",
+        monitor = dict(zip(("name", "url", "type", "status", "interval", "created_at", "last_checked", "last_changed",
                             "gaps_since", "alert_mode", "has_live_peers"), row))
         downs = cursor.execute(
             "SELECT went_down_at, went_up_at FROM downtime_events INDEXED BY idx_downtime_resource_end "
@@ -1409,10 +1421,18 @@ def _apply_status_updates(cursor, updates: list[dict], now: int):
         error_msg = item.get("error_msg")
         latency_ms = item.get("latency_ms")
 
-        cursor.execute("SELECT status, last_changed FROM resources WHERE id = ?", (resource_id,))
+        cursor.execute("SELECT status, last_changed, last_checked, created_at FROM resources WHERE id = ?",
+                       (resource_id,))
         row = cursor.fetchone()
         if not row:
             continue
+
+        # Nothing is written while checks are skipped or the host sleeps: the first result afterwards
+        # records that time, in the transaction that stores it (/graph draws it as no data)
+        before, limit = row[2] or row[3], item.get("unchecked_after")
+        if limit and before and now - before > limit:
+            cursor.execute("INSERT INTO history_gaps(resource_id, started_at, ended_at, kind) "
+                           "VALUES (?, ?, ?, 'unchecked')", (resource_id, before, now))
 
         old_status = row[0]
         if old_status != status:

@@ -290,7 +290,7 @@ class TestRecording(_Db):
         self.sql("UPDATE chats SET abandoned_at = ? WHERE dc_chat_id = ?", NOW - DAY, OTHER_CHAT)
         self.sql("DELETE FROM config WHERE key = 'history_gaps_since'")
         database.init_db()
-        database.init_db()  # only the first start records them
+        database.init_db()  # recorded once
         self.assertEqual(self.gaps(), [(paused, NOW, NOW + HOUR, "pause"),
                                        (gone, NOW - DAY, database._OPEN_GAP, "chat")])
         self.assertEqual(database.get_config("history_gaps_since"), str(NOW))
@@ -629,6 +629,248 @@ class TestScale(_Command):
                 self.assertEqual(scans, [], statement)
         finally:
             conn.close()
+
+
+class TestNotChecked(_Command):
+    """Skipped checks and a sleeping host write nothing; the next stored result records that time."""
+    def setUp(self):
+        super().setUp()
+        self.result = (True, None, 5)
+
+        async def probe(*args, **kwargs):
+            return self.result
+
+        self.enterContext(patch.multiple(
+            bot, check_network_probe=probe, check_host_internet_connectivity=AsyncMock(return_value=True),
+            dc_bot_instance=None, dc_accid=None, async_event_loop=None))
+
+    def check(self):
+        asyncio.run(bot.check_group_task(database.get_resources(CHAT), asyncio.Semaphore(1)))
+
+    def minutes(self, count):
+        for _ in range(count):
+            self.clock.now += 60
+            self.check()
+
+    def rows(self):
+        return [g for g in self.gaps() if g[3] == "unchecked"]
+
+    def drawn(self, rid):
+        message = self.reply(rid)
+        self.assertIsNotNone(message.file, message.text)
+        return self.reports[-1], message.text
+
+    def test_skipped_checks_stay_no_data_after_checks_resume(self):
+        for why in (bot.RATE_LIMITED_MSG, bot.NO_IPV6_MSG, bot.TCP_UNRELIABLE_MSG, "ICMP unavailable"):
+            with self.subTest(why=why):
+                self.clock.now = NOW
+                rid = self.monitor(url="http://site.example.org")
+                self.result = (None, why, None)
+                self.minutes(180)
+                self.assertEqual(self.rows(), [])  # nothing is written while checks are skipped
+                self.result = (True, None, 5)
+                self.minutes(3)
+                self.assertEqual(self.rows(), [(rid, NOW - 30, NOW + 181 * 60, "unchecked")])
+                report, text = self.drawn(rid)
+                self.assertEqual(state_at(report.day, NOW + HOUR), graph.NO_DATA)
+                self.assertEqual(state_at(report.day, NOW + 182 * 60), graph.UP)
+                self.assertIn("(not checked)", text)
+                database.delete_resource(CHAT, rid)
+
+    def test_a_host_that_slept(self):
+        rid = self.monitor(url="http://site.example.org")
+        self.minutes(5)
+        self.assertEqual(self.rows(), [])
+        slept = self.clock.now
+        self.clock.now += 8 * HOUR
+        self.check()
+        self.assertEqual(self.rows(), [(rid, slept, slept + 8 * HOUR, "unchecked")])
+        report, _ = self.drawn(rid)
+        self.assertEqual(state_at(report.day, slept + 4 * HOUR), graph.NO_DATA)
+        self.assertEqual(report.day.no_data, 8 * HOUR)
+
+    def test_a_new_monitor_skipped_for_days(self):
+        rid = self.monitor(url="http://site.example.org", created=NOW - 3 * DAY, last_checked=None, status="unknown")
+        self.result = (None, bot.NO_IPV6_MSG, None)
+        self.check()
+        self.result = (True, None, 5)
+        self.check()
+        report, _ = self.drawn(rid)
+        self.assertEqual(state_at(report.month, NOW - 2 * DAY), graph.NO_DATA)
+
+    def test_an_open_outage_is_not_downtime_while_checks_were_skipped(self):
+        rid = self.monitor(url="http://site.example.org", status="down")
+        self.down(rid, NOW - HOUR, None)
+        self.clock.now += 5 * HOUR
+        self.sql("UPDATE resources SET alert_state = 'down', last_changed = ? WHERE id = ?", NOW - HOUR, rid)
+        self.result = (False, "Connection refused", None)
+        self.check()
+        report, _ = self.drawn(rid)
+        self.assertEqual(state_at(report.day, NOW + 2 * HOUR), graph.NO_DATA)
+        self.assertEqual(state_at(report.day, NOW - 40 * 60), graph.DOWN)
+
+    def store(self, rid, is_up=True):
+        row = database.get_resource_by_id(rid)
+        database.record_check_results([bot._status_update_for(row, is_up, None if is_up else "refused")])
+
+    def test_the_usual_time_between_results_is_not_a_gap(self):
+        cases = [  # (check type, interval, down for, the longest ordinary time between two results)
+            ("http", 60, 0, 75), ("http", 60, 0, 260), ("ping", 60, 0, 150), ("http", 3600, 0, 3800),
+            ("http", 60, 2 * DAY, 315), ("http", 60, 8 * DAY, 915), ("http", 60, 15 * DAY, 3615), ("tls", 900, 0, 915)]
+        for i, (kind, interval, down_for, apart) in enumerate(cases):
+            with self.subTest(kind=kind, interval=interval, down_for=down_for, apart=apart):
+                rid = self.monitor(url=f"http://{i}.example.org", kind=kind,
+                                   status="down" if down_for else "up")
+                self.sql("UPDATE resources SET interval = ?, last_changed = ?, last_checked = ? WHERE id = ?",
+                         interval, int(self.clock.now) - down_for, int(self.clock.now), rid)
+                for _ in range(3):
+                    self.clock.now += apart
+                    self.store(rid, not down_for)
+                self.assertEqual(self.rows(), [])
+
+    def test_peer_judged_results_on_the_vote_grid_are_not_gaps(self):
+        rid = self.monitor(url="host.example.org:22", kind="tcp", status="down")
+        self.sql("UPDATE resources SET alert_state = 'down', last_changed = ? WHERE id = ?", NOW - HOUR, rid)
+        votes = [{"node_name": n, "status": "down", "latency_ms": None, "error_msg": "refused"} for n in "AB"]
+
+        def judge():
+            asyncio.run(bot._judge_by_peers(database.get_resources(CHAT), database.get_resources(CHAT)[0], "why"))
+
+        with patch.multiple(bot, _quorum_resource_ids=AsyncMock(return_value={rid}),
+                            collect_peer_votes=AsyncMock(return_value=votes), sync_chat_incident_state=AsyncMock()):
+            for _ in range(3):
+                self.clock.now += 600
+                judge()
+            self.assertEqual(self.rows(), [])
+            self.clock.now += 2 * HOUR
+            judge()
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_the_caption_leaves_to_each_cause_what_it_explains(self):
+        report = graph.build(NOW, [], [], [(NOW - 5 * DAY, NOW - 4 * DAY, "bot_stop"),
+                                           (NOW - 5 * DAY - 120, NOW - 4 * DAY + 60, "unchecked"),
+                                           (NOW - 2 * DAY, NOW - 2 * DAY + HOUR, "net"),
+                                           (NOW - 2 * DAY - HOUR, NOW - 2 * DAY + HOUR, "unchecked")])
+        self.assertEqual([g[:2] for g in report.gaps if g[2] == "unchecked"], [(NOW - 2 * DAY - HOUR, NOW - 2 * DAY)])
+        self.assertEqual(report.month.no_data, DAY + 180 + 2 * HOUR)  # the numbers still use every gap
+
+    def test_after_a_stop_the_caption_names_the_stop_only(self):
+        rid = self.monitor(url="http://site.example.org", last_checked=NOW - 3 * HOUR)
+        database.record_startup_gap()
+        self.clock.now += 40
+        self.check()
+        report, text = self.drawn(rid)
+        self.assertIn("(bot stopped)", text)
+        self.assertNotIn("not checked", text)
+        self.assertEqual(report.day.no_data, 3 * HOUR + 40)
+
+    def test_writes_only_when_such_a_period_ends_at_production_size(self):
+        ids = [self.monitor(url=f"http://{i}.example.org", last_checked=NOW) for i in range(200)]
+
+        def one_pass():
+            """(history_gaps inserts, transactions) of storing one result for every monitor."""
+            rows = [database.get_resource_by_id(rid) for rid in ids]
+            statements = []
+            database._get_writer_conn().set_trace_callback(statements.append)
+            try:
+                for row in rows:
+                    database.record_check_results([bot._status_update_for(row, True, None)])
+            finally:
+                database._get_writer_conn().set_trace_callback(None)
+            return (sum("INSERT INTO history_gaps" in s for s in statements),
+                    sum(s.strip().upper() == "COMMIT" for s in statements))
+
+        for _ in range(10):  # ten ordinary minutes
+            self.clock.now += 60
+            self.assertEqual(one_pass(), (0, 200))
+        self.clock.now += HOUR  # nothing stored for an hour
+        self.assertEqual(one_pass(), (200, 200))  # inside the transactions that store the results
+        self.clock.now += 60
+        self.assertEqual(one_pass(), (0, 200))
+        self.assertEqual(len(self.rows()), 200)
+
+
+class TestNoAddressInTheCaption(_Command):
+    def first_line(self, url, name, kind="http"):
+        rid = self.monitor(url=url, name=name, kind=kind)
+        message = self.reply(rid)
+        bot._graph_chat_sent.clear()
+        return message.text.split("\n")[0], rid
+
+    def test_a_name_that_would_show_the_address_is_left_out(self):
+        long_url = "https://site.example.org/" + "a" * 120
+        for url, name, kind in (
+                ("https://site.example.org/path?key=1", "https://site.example.org/path?key=1", "http"),
+                (long_url, long_url[:database.MAX_NAME_LENGTH], "http"),
+                ("host.example.org:22", "host.example.org:22", "tcp"),
+                ("host.example.org", "host.example.org", "ping"),
+                ("192.0.2.9", "192.0.2.9", "ping"),
+                ("2001:db8::9", "2001:DB8:0::9", "ping"),
+                ("[2001:db8::9]:22", "[2001:DB8:0::9]:22", "tcp"),
+                ("smtp://mail.example.org", "SMTP://mail.example.org:25", "smtp"),
+                ("https://docs.example.org", "Manual - docs.example.org", "http"),
+                ("tls://inner.example.org@192.0.2.9:443", "inner.example.org", "tls")):
+            with self.subTest(url=url, name=name):
+                line, rid = self.first_line(url, name, kind)
+                self.assertEqual(line, f"📈 Monitor (ID: {rid})")
+
+    def test_a_name_is_kept(self):
+        for url, name, kind in (("https://site.example.org", "My site", "http"),
+                                ("host.example.org:22", "Пример 🚀", "tcp"),
+                                ("http://10.example.org", "s", "http")):
+            with self.subTest(name=name):
+                line, rid = self.first_line(url, name, kind)
+                self.assertEqual(line, f"📈 {name} (ID: {rid})")
+
+    def test_added_without_a_name(self):
+        with patch.object(bot, "is_safe_target_url", return_value=True), \
+                patch.object(bot, "_monitor_sender", return_value=("user@example.org", True)):
+            event = SimpleNamespace(msg=SimpleNamespace(chat_id=CHAT, from_id=10), payload="host.example.org:22")
+            bot.add_command(self.client, 1, event)
+        rid = database.get_resources(CHAT)[0]["id"]
+        self.sql("UPDATE resources SET last_checked = ? WHERE id = ?", NOW, rid)
+        self.assertNotIn("example.org", self.reply(rid).text)
+
+
+class TestAfterARollback(_Db):
+    """An older version pauses, resumes and re-adds without recording it; the next start catches up."""
+    def test_a_pause_set_while_rolled_back(self):
+        rid = self.monitor()
+        self.sql("UPDATE resources SET maintenance_until = ? WHERE id = ?", NOW + 2 * HOUR, rid)
+        database.init_db()
+        database.init_db()
+        self.assertEqual(self.gaps(), [(rid, NOW, NOW + 2 * HOUR, "pause")])
+
+    def test_a_resume_while_rolled_back(self):
+        rid = self.monitor()
+        database.set_resource_maintenance(CHAT, rid, NOW + 2 * DAY)
+        self.sql("UPDATE resources SET maintenance_until = 0 WHERE id = ?", rid)
+        self.clock.now += 600
+        database.init_db()
+        self.assertEqual(self.gaps(), [(rid, NOW, NOW + 600, "pause")])
+
+    def test_a_chat_added_back_while_rolled_back(self):
+        rid = self.monitor()
+        database.set_chat_abandoned(CHAT, NOW - DAY)
+        self.sql("UPDATE chats SET abandoned_at = NULL")
+        database.init_db()
+        self.assertEqual(self.gaps(), [(rid, NOW - DAY, NOW, "chat")])
+
+    def test_a_chat_removed_while_rolled_back(self):
+        rid = self.monitor()
+        database.get_or_create_chat_token(CHAT)
+        self.sql("UPDATE chats SET abandoned_at = ?", NOW - DAY)
+        database.init_db()
+        self.assertEqual(self.gaps(), [(rid, NOW - DAY, database._OPEN_GAP, "chat")])
+
+    def test_an_ordinary_restart_changes_nothing(self):
+        rid, other = self.monitor(), self.monitor(url="https://two.example.org", chat=OTHER_CHAT)
+        database.set_resource_maintenance(CHAT, rid, NOW + HOUR)
+        database.set_chat_abandoned(OTHER_CHAT, NOW - DAY)
+        before = self.gaps()
+        self.clock.now += 600
+        database.init_db()
+        self.assertEqual(self.gaps(), before)
 
 
 if __name__ == "__main__":

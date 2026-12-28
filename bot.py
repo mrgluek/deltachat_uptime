@@ -6305,8 +6305,10 @@ async def _judge_by_peers(group, rep, error_msg: str) -> None:
         summary = None if state == "up" else f"{error_msg} — {_votes_summary(votes)}"
         outcomes.append((r, state != "down", summary))
     _note_vote_decision(vote_key, votes, peer_results, quorum_changed, previous_vote)
-    await run_db(database.record_check_results,
-                 [_status_update_for(r, is_up, err) for r, is_up, err in outcomes], None)
+    updates = [_status_update_for(r, is_up, err) for r, is_up, err in outcomes]
+    for update in updates:  # the peers are asked on the vote grid only: results that far apart are ordinary here
+        update["unchecked_after"] = max(update["unchecked_after"], 2 * QUORUM_REVOTE_STEPS[-1])
+    await run_db(database.record_check_results, updates, None)
     for r, is_up, err in outcomes:
         await handle_check_result(r, is_up, err, status_written=True)
 
@@ -6976,7 +6978,8 @@ def _status_update_for(resource, is_up, error_msg, latency_ms=None) -> dict:
         status = "up" if is_up else "down"
         failures = 0 if is_up else ((resource.get("consecutive_failures") or 0) + 1)
     return {"id": resource["id"], "status": status, "consecutive_failures": failures,
-            "error_msg": error_msg, "latency_ms": latency_ms}
+            "error_msg": error_msg, "latency_ms": latency_ms,
+            "unchecked_after": unchecked_after(resource, int(time.time()))}
 
 
 async def handle_check_result(resource, is_up, error_msg, latency_ms=None, status_written=False):
@@ -7048,6 +7051,17 @@ def failed_check_window(check_type: str | None) -> float:
     attempts = (1 + CHECK_RETRIES) * check_attempt_seconds(check_type) + CHECK_RETRIES * CHECK_RETRY_GAP
     vote = CROSS_CHECK_BATCH_WINDOW + CROSS_CHECK_BATCH_TIMEOUT + 5
     return attempts + 15 + vote
+
+
+UNCHECKED_MIN_SECONDS = 300  # /graph: a pause between two results shorter than this is never "not checked"
+
+
+def unchecked_after(resource: dict, now: int) -> int:
+    """A result that comes this much later than the one before means the monitor was not checked in between
+    (checks skipped, the host asleep). Above what a slow failing check or two intervals can take."""
+    interval = effective_check_interval(max(10, resource.get("interval") or 60), resource.get("status"),
+                                        resource.get("last_changed"), now)
+    return int(max(UNCHECKED_MIN_SECONDS, 2 * interval + 60, interval + failed_check_window(resource.get("type"))))
 
 
 def format_every(seconds: int) -> str:
@@ -12347,7 +12361,6 @@ def history_command(bot, accid, event):
 GRAPH_REPEAT_SECONDS = 60      # the same monitor in the same chat
 GRAPH_CHAT_LIMIT = 10          # pictures per chat ...
 GRAPH_CHAT_WINDOW = 600        # ... in this many seconds
-GRAPH_UNCHECKED_SECONDS = 600  # at least this long without a check (and 3 intervals) is "not checked"
 GRAPH_FILE_MAX_AGE = 3600      # a picture whose send failed is removed by a later command
 GRAPH_SEND_TTL = 1800          # a send still queued by then is dropped, before its file is removed
 _graph_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="uptime_graph")
@@ -12385,6 +12398,23 @@ def _graph_refusal(accid, chat_id, monitor_id) -> str | None:
     return None
 
 
+def _graph_caption_name(name, url) -> str:
+    """The monitor's name for the /graph caption, or "" when it would show the address: a monitor added
+    without a name carries its target as the name (/add, /sync), and a page title can hold the host."""
+    name = " ".join((name or "").split())
+    low, target = name.lower(), (url or "").lower()
+    hosts = [database.target_host(url)]
+    if database.is_local_only_url(url):
+        hosts.append(urlparse(target).username)  # the server name of a tls:// target
+    if ("://" in low or low == target or any(host and host in low for host in hosts)
+            or (len(name) >= database.MAX_NAME_LENGTH and target.startswith(low))):
+        return ""
+    with contextlib.suppress(ValueError):
+        if name and parse_target(name)[1] == url:  # the same address written differently
+            return ""
+    return name
+
+
 def _draw_graph(accid, chat_id, monitor_id) -> tuple[str, str | None]:
     """(text, picture file or None) that answers /graph <id>."""
     import graph  # loads Pillow only on a node that is asked for a picture
@@ -12406,16 +12436,15 @@ def _draw_graph(accid, chat_id, monitor_id) -> tuple[str, str | None]:
     gaps = [(max(a, created), b, kind) for a, b, kind in history["gaps"] if b > created]
     if created > start:
         gaps.append((start, created, "added"))
-    interval = effective_check_interval(max(10, monitor["interval"] or 60), monitor["status"],
-                                        monitor["last_changed"], now)
-    if last_checked and now - last_checked > max(GRAPH_UNCHECKED_SECONDS, 3 * interval):
+    # Not checked until now: earlier such periods were recorded when the checks resumed
+    if last_checked and now - last_checked > unchecked_after(monitor, now):
         gaps.append((last_checked, now, "unchecked"))
     report = graph.build(now, history["downs"], history["partials"], gaps)
 
     since = int(monitor["gaps_since"] or 0)
     node_only = (database.is_local_only_url(monitor["url"]) or monitor["alert_mode"] == "local"
                  or not monitor["has_live_peers"])
-    text = graph.caption(monitor["name"], monitor_id, report, node_only=node_only,
+    text = graph.caption(_graph_caption_name(monitor["name"], monitor["url"]), monitor_id, report, node_only=node_only,
                          unrecorded_before=since if since > max(start, created) else None)
     picture = graph.render(monitor_id, report)
 
